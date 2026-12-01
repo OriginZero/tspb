@@ -65,6 +65,243 @@ fn is_aggregator_pom(path: &Path) -> bool {
     })
 }
 
+/// Enclosing Maven multi-module reactor for a launchable child module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MavenReactor {
+    /// Outermost aggregator directory whose `<modules>` chain reaches the module.
+    pub root: PathBuf,
+    /// Forward-slash relative path from `root` to the module (for `mvn -pl`).
+    pub module_rel: String,
+    /// Profiles encountered along the `<modules>` chain: `(profile_id, active_by_default)`.
+    pub required_profiles: Vec<(String, bool)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PomModule {
+    pub path: String,
+    pub profile: Option<(String, bool)>,
+}
+
+/// Extract `<module>` entries from top-level `<modules>` and `<profiles>/<profile>/<modules>`.
+pub(crate) fn parse_pom_modules(raw: &str) -> Vec<PomModule> {
+    let clean = strip_xml_comments(raw);
+    let mut reader = Reader::from_str(&clean);
+    reader.config_mut().trim_text(true);
+
+    let mut stack: Vec<String> = Vec::new();
+    let mut top_modules: Vec<PomModule> = Vec::new();
+    let mut profile_modules: Vec<PomModule> = Vec::new();
+
+    let mut cur_profile_id: Option<String> = None;
+    let mut cur_profile_default = false;
+    let mut cur_profile_mods: Vec<String> = Vec::new();
+    let mut text_buf = String::new();
+    let mut capture = false;
+
+    while let Ok(ev) = reader.read_event() {
+        match ev {
+            Event::Start(e) => {
+                let tag = e.name().as_ref().to_string();
+                stack.push(tag);
+                let path_slice: Vec<&str> = stack.iter().map(String::as_str).collect();
+                match path_slice.as_slice() {
+                    ["project", "profiles", "profile"] => {
+                        cur_profile_id = None;
+                        cur_profile_default = false;
+                        cur_profile_mods.clear();
+                    }
+                    ["project", "modules", "module"]
+                    | ["project", "profiles", "profile", "id"]
+                    | [
+                        "project",
+                        "profiles",
+                        "profile",
+                        "activation",
+                        "activeByDefault",
+                    ]
+                    | ["project", "profiles", "profile", "modules", "module"] => {
+                        text_buf.clear();
+                        capture = true;
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(t) if capture => {
+                text_buf.push_str(t.as_ref());
+            }
+            Event::CData(c) if capture => {
+                text_buf.push_str(c.as_ref());
+            }
+            Event::End(_) => {
+                let path_slice: Vec<&str> = stack.iter().map(String::as_str).collect();
+                match path_slice.as_slice() {
+                    ["project", "modules", "module"] => {
+                        let v = text_buf.trim();
+                        if !v.is_empty() {
+                            top_modules.push(PomModule {
+                                path: v.to_string(),
+                                profile: None,
+                            });
+                        }
+                        capture = false;
+                    }
+                    ["project", "profiles", "profile", "id"] => {
+                        let v = text_buf.trim();
+                        if !v.is_empty() {
+                            cur_profile_id = Some(v.to_string());
+                        }
+                        capture = false;
+                    }
+                    [
+                        "project",
+                        "profiles",
+                        "profile",
+                        "activation",
+                        "activeByDefault",
+                    ] => {
+                        cur_profile_default = text_buf.trim().eq_ignore_ascii_case("true");
+                        capture = false;
+                    }
+                    ["project", "profiles", "profile", "modules", "module"] => {
+                        let v = text_buf.trim();
+                        if !v.is_empty() {
+                            cur_profile_mods.push(v.to_string());
+                        }
+                        capture = false;
+                    }
+                    ["project", "profiles", "profile"] => {
+                        let prof = cur_profile_id.take().map(|id| (id, cur_profile_default));
+                        for m in cur_profile_mods.drain(..) {
+                            profile_modules.push(PomModule {
+                                path: m,
+                                profile: prof.clone(),
+                            });
+                        }
+                        cur_profile_default = false;
+                    }
+                    _ => {}
+                }
+                stack.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    // Prefer top-level <modules> over profile-declared duplicates.
+    top_modules.extend(profile_modules);
+    top_modules
+}
+
+fn normalize_path_key(p: &Path) -> String {
+    if let Ok(canon) = fs::canonicalize(p) {
+        let s = canon.to_string_lossy();
+        return if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s.into_owned()
+        };
+    }
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    let s = out.to_string_lossy();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn join_pom_module(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.replace('\\', "/").split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Walk up from `module_dir` to find the outermost enclosing Maven aggregator
+/// whose `<modules>` chain reaches `module_dir`. Returns `None` for standalone
+/// single-module projects.
+pub(crate) fn find_maven_reactor(module_dir: &Path) -> Option<MavenReactor> {
+    if !module_dir.join("pom.xml").is_file() {
+        return None;
+    }
+    let home = dirs::home_dir().unwrap_or_default();
+    let mut cur_target_key = normalize_path_key(module_dir);
+    let mut best_root: Option<PathBuf> = None;
+    let mut required_profiles: Vec<(String, bool)> = Vec::new();
+    let mut cur = module_dir.parent();
+
+    for _ in 0..6 {
+        let Some(dir) = cur else { break };
+        if (!home.as_os_str().is_empty() && dir == home.as_path()) || dir.parent().is_none() {
+            break;
+        }
+        let pom = dir.join("pom.xml");
+        if pom.is_file()
+            && let Ok(raw) = fs::read_to_string(&pom)
+        {
+            let modules = parse_pom_modules(&raw);
+            if let Some(matched) = modules
+                .iter()
+                .find(|m| normalize_path_key(&join_pom_module(dir, &m.path)) == cur_target_key)
+            {
+                best_root = Some(dir.to_path_buf());
+                cur_target_key = normalize_path_key(dir);
+                if let Some((pid, is_def)) = &matched.profile
+                    && !required_profiles.iter().any(|(id, _)| id == pid)
+                {
+                    required_profiles.push((pid.clone(), *is_def));
+                }
+            }
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    let root = best_root?;
+    let rel_buf = if let Ok(p) = module_dir.strip_prefix(&root) {
+        p.to_path_buf()
+    } else {
+        let canon_mod = fs::canonicalize(module_dir).ok()?;
+        let canon_root = fs::canonicalize(&root).ok()?;
+        canon_mod.strip_prefix(&canon_root).ok()?.to_path_buf()
+    };
+    let module_rel = rel_buf
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if module_rel.is_empty() {
+        return None;
+    }
+    Some(MavenReactor {
+        root,
+        module_rel,
+        required_profiles,
+    })
+}
+
 pub fn scan(cfg: &Config, idea_roots: &[PathBuf], rep: &Reporter) -> Vec<Project> {
     let mut roots: Vec<PathBuf> = cfg.effective_roots();
     if !cfg.strict_roots {

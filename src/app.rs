@@ -169,6 +169,7 @@ pub struct App {
     pub should_quit: bool,
     pub hitboxes: Hitboxes,
     pub last_proc_refresh: Instant,
+    proc_scan_rx: Option<std::sync::mpsc::Receiver<Vec<RunningApp>>>,
 }
 
 impl App {
@@ -240,6 +241,7 @@ impl App {
             should_quit: false,
             hitboxes: Hitboxes::default(),
             last_proc_refresh: Instant::now(),
+            proc_scan_rx: None,
             cfg,
         };
         app.pick_default_tools();
@@ -430,6 +432,11 @@ impl App {
                     })
                     .unwrap_or_default();
 
+                let phase = if m.is_building() {
+                    " · building deps"
+                } else {
+                    ""
+                };
                 rows.push(Row {
                     kind: RowKind::App {
                         project: self
@@ -444,8 +451,8 @@ impl App {
                     origin: Origin::Idea,
                     state: m.state,
                     detail: format!(
-                        "pid {} · started {} · managed{}",
-                        m.pid, m.started_at, ports
+                        "pid {} · started {} · managed{}{}",
+                        m.pid, m.started_at, phase, ports
                     ),
                 });
             }
@@ -1332,8 +1339,10 @@ impl App {
                         Ok(()) => {
                             self.reset_log_stream();
                             self.file_logs.retain(|_, s| s.pid != Some(pid));
+                            self.inv.running.retain(|a| a.pid != pid);
+                            self.rebuild_rows();
                             self.message = format!("sent stop to pid {pid}");
-                            self.refresh_processes();
+                            self.request_process_refresh();
                         }
                         Err(e) => self.message = format!("stop failed: {e}"),
                     }
@@ -1749,18 +1758,31 @@ impl App {
             .launch(&project, &cfg, &jdk, maven.as_ref(), &self.cfg)
         {
             Ok(id) => {
+                let is_building = self
+                    .runner
+                    .managed
+                    .get(&id)
+                    .is_some_and(|m| m.is_building());
                 self.selected_log_id = Some(id.clone());
                 self.selected_log_pid = self.runner.managed.get(&id).map(|m| m.pid);
                 self.shown_log_id = Some(id.clone());
                 self.shown_log_pid = self.selected_log_pid;
                 self.enter_pane(Focus::Log);
                 self.log_follow = true;
+                self.rebuild_rows();
                 self.sync_log_view();
-                self.message = format!(
-                    "launched {} with {} ({}) · log is live",
-                    project.name, jdk.name, jdk.version
-                );
-                self.refresh_processes();
+                self.message = if is_building {
+                    format!(
+                        "building deps for {} with {} ({}) · live log below",
+                        project.name, jdk.name, jdk.version
+                    )
+                } else {
+                    format!(
+                        "launched {} with {} ({}) · log is live",
+                        project.name, jdk.name, jdk.version
+                    )
+                };
+                self.request_process_refresh();
                 Ok(id)
             }
             Err(e) => {
@@ -1795,7 +1817,8 @@ impl App {
                 } else {
                     format!("stopped {id}")
                 };
-                self.refresh_processes();
+                self.rebuild_rows();
+                self.request_process_refresh();
             }
             Err(e) => self.message = format!("stop failed: {e}"),
         }
@@ -1871,11 +1894,37 @@ impl App {
         }
     }
 
-    fn refresh_processes(&mut self) {
-        self.inv.running = scan::process::scan();
-        self.log_file_cache.borrow_mut().clear();
-        self.prune_stopped_file_logs();
-        self.rebuild_rows();
+    fn request_process_refresh(&mut self) {
+        if self.proc_scan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.proc_scan_rx = Some(rx);
+        self.last_proc_refresh = Instant::now();
+        let _ = std::thread::Builder::new()
+            .name("tspb-proc-scan".into())
+            .spawn(move || {
+                let _ = tx.send(scan::process::scan());
+            });
+    }
+
+    fn poll_process_refresh(&mut self) {
+        let Some(rx) = self.proc_scan_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(running) => {
+                self.proc_scan_rx = None;
+                self.inv.running = running;
+                self.log_file_cache.borrow_mut().clear();
+                self.prune_stopped_file_logs();
+                self.rebuild_rows();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.proc_scan_rx = None;
+            }
+        }
     }
 
     fn reset_log_stream(&mut self) {
@@ -1951,7 +2000,31 @@ impl App {
     }
 
     pub fn tick(&mut self) {
-        self.runner.poll();
+        let poll = self.runner.poll();
+        for (old_pid, new_pid) in poll.pid_updates {
+            if self.confirm_pid == Some(old_pid) {
+                self.confirm_pid = Some(new_pid);
+            }
+            if self.selected_log_pid == Some(old_pid) {
+                self.selected_log_pid = Some(new_pid);
+            }
+            if self.shown_log_pid == Some(old_pid) {
+                self.shown_log_pid = Some(new_pid);
+            }
+            for row in &mut self.rows {
+                if let RowKind::App {
+                    pid: Some(ref mut p),
+                    ..
+                } = row.kind
+                    && *p == old_pid
+                {
+                    *p = new_pid;
+                }
+            }
+        }
+        if poll.changed {
+            self.rebuild_rows();
+        }
         self.poll_file_logs();
         self.sync_log_target();
         // While following the tail, every new line scrolls into view. An app
@@ -1960,9 +2033,9 @@ impl App {
         if self.log_follow {
             self.sync_log_view();
         }
+        self.poll_process_refresh();
         if self.last_proc_refresh.elapsed() >= Duration::from_secs(3) {
-            self.refresh_processes();
-            self.last_proc_refresh = Instant::now();
+            self.request_process_refresh();
         }
     }
 

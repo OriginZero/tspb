@@ -330,6 +330,7 @@ mvn.cmd spring-boot:run \
 | `extra_args` | 追加到每次启动的参数 |
 | `log_capacity` / `tick_ms` | 日志缓冲行数 / 刷新间隔 |
 | `skip_jbr` | 是否排除 IDEA 自带 JBR |
+| `build_reactor_deps` | 默认 true：多模块 Maven 仓库启动/重启前，先在聚合根目录增量构建上游依赖（`-pl <module> -am -B -DskipTests -Dspring-boot.repackage.skip=true install`），避免加载旧版模块产物；`--no-build-deps` 可关闭 |
 
 ## 已知限制
 

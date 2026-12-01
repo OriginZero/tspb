@@ -2651,3 +2651,461 @@ fn parse_netstat_extracts_listening_ports_per_pid() {
         Some(&[7017, 8720][..])
     );
 }
+
+#[test]
+fn find_maven_reactor_resolves_nested_and_profile_modules() {
+    use crate::scan::project::find_maven_reactor;
+    use std::fs;
+
+    let tmp = std::env::temp_dir().join(format!("tspb-reactor-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 3-level JeecgBoot/Synergy-style layout: root pom declares `server-cloud` inside
+    // an activeByDefault profile, and `server-cloud` declares `system-cloud-start`.
+    let repo = tmp.join("synergy-boot");
+    let biz = repo
+        .join("synergy-module-system")
+        .join("synergy-system-biz");
+    let cloud = repo.join("synergy-server-cloud");
+    let start = cloud.join("synergy-system-cloud-start");
+    let standalone = tmp.join("standalone-app");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&biz).unwrap();
+    fs::create_dir_all(&start).unwrap();
+    fs::create_dir_all(&standalone).unwrap();
+
+    fs::write(
+        repo.join("pom.xml"),
+        r#"<project>
+            <modules>
+                <module>synergy-module-system</module>
+            </modules>
+            <profiles>
+                <profile>
+                    <id>dev</id>
+                    <activation><activeByDefault>true</activeByDefault></activation>
+                </profile>
+                <profile>
+                    <id>SpringCloud</id>
+                    <activation><activeByDefault>true</activeByDefault></activation>
+                    <modules>
+                        <module>synergy-server-cloud</module>
+                    </modules>
+                </profile>
+            </profiles>
+        </project>"#,
+    )
+    .unwrap();
+    fs::write(
+        cloud.join("pom.xml"),
+        r#"<project>
+            <modules>
+                <module>synergy-system-cloud-start</module>
+            </modules>
+        </project>"#,
+    )
+    .unwrap();
+    fs::write(
+        start.join("pom.xml"),
+        "<project><artifactId>synergy-system-cloud-start</artifactId></project>",
+    )
+    .unwrap();
+    fs::write(
+        standalone.join("pom.xml"),
+        "<project><artifactId>standalone-app</artifactId></project>",
+    )
+    .unwrap();
+
+    let reactor =
+        find_maven_reactor(&start).expect("nested cloud start must find enclosing reactor");
+    assert_eq!(
+        fs::canonicalize(&reactor.root).unwrap(),
+        fs::canonicalize(&repo).unwrap()
+    );
+    assert_eq!(
+        reactor.module_rel,
+        "synergy-server-cloud/synergy-system-cloud-start"
+    );
+    assert_eq!(
+        reactor.required_profiles,
+        vec![("SpringCloud".to_string(), true)]
+    );
+
+    assert!(
+        find_maven_reactor(&standalone).is_none(),
+        "standalone single-module project must not trigger a reactor pre-build"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn reactor_build_invocation_preserves_default_profiles_and_forwards_maven_flags() {
+    use crate::runner::build_reactor_invocation;
+    use crate::scan::project::MavenReactor;
+
+    let reactor_default = MavenReactor {
+        root: PathBuf::from("/work/synergy-boot"),
+        module_rel: "synergy-server-cloud/synergy-system-cloud-start".into(),
+        required_profiles: vec![("SpringCloud".into(), true)],
+    };
+    let mvn_bin = PathBuf::from("/opt/mvn/bin/mvn");
+
+    // Without user -P, activeByDefault profiles must NOT be passed via -P
+    // (otherwise Maven disables other activeByDefault profiles like `dev`).
+    let cfg = Config {
+        extra_args: vec![
+            "-s".into(),
+            "/custom/settings.xml".into(),
+            "-o".into(),
+            "-Dmaven.repo.local=/tmp/m2".into(),
+            "-Dspring-boot.run.profiles=local".into(),
+            "--unknown-boot-flag".into(),
+        ],
+        ..Config::default()
+    };
+    let (_, args) = build_reactor_invocation(&reactor_default, &mvn_bin, None, &cfg);
+    assert_eq!(
+        args,
+        vec![
+            "-B",
+            "-pl",
+            "synergy-server-cloud/synergy-system-cloud-start",
+            "-am",
+            "-DskipTests",
+            "-Dspring-boot.repackage.skip=true",
+            "-s",
+            "/custom/settings.xml",
+            "-o",
+            "-Dmaven.repo.local=/tmp/m2",
+            "install",
+        ]
+    );
+
+    // When the user explicitly sets -P test, activeByDefault SpringCloud would be
+    // deactivated by Maven unless appended to -P.
+    let cfg_with_p = Config {
+        extra_args: vec!["-P".into(), "test".into()],
+        ..Config::default()
+    };
+    let (_, args_p) = build_reactor_invocation(&reactor_default, &mvn_bin, None, &cfg_with_p);
+    assert!(args_p.windows(2).any(|w| w == ["-P", "test,SpringCloud"]));
+
+    // A non-default required profile must always be activated via -P.
+    let reactor_opt = MavenReactor {
+        root: PathBuf::from("/work/synergy-boot"),
+        module_rel: "cloud-start".into(),
+        required_profiles: vec![("cloud".into(), false)],
+    };
+    let (_, args_opt) = build_reactor_invocation(&reactor_opt, &mvn_bin, None, &Config::default());
+    assert!(args_opt.windows(2).any(|w| w == ["-P", "cloud"]));
+}
+
+fn write_fake_mvn(dir: &std::path::Path, name: &str, win_body: &str, unix_body: &str) -> Maven {
+    let exe = if cfg!(windows) {
+        let p = dir.join(format!("{name}.cmd"));
+        std::fs::write(&p, win_body).unwrap();
+        p
+    } else {
+        let p = dir.join(name);
+        std::fs::write(&p, unix_body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+    Maven {
+        name: "fake-mvn".into(),
+        home: dir.to_path_buf(),
+        version: "3.9.9".into(),
+        executable: exe,
+        origin: Origin::Project,
+        wrapper: false,
+    }
+}
+
+#[test]
+fn runner_two_stage_reactor_launch_runs_build_then_app() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!("tspb-twostage-ok-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let root = tmp.join("repo");
+    let start = root.join("cloud").join("system-start");
+    let bin = tmp.join("bin");
+    fs::create_dir_all(&start).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modules><module>cloud/system-start</module></modules></project>",
+    )
+    .unwrap();
+    fs::write(
+        start.join("pom.xml"),
+        "<project><artifactId>system-start</artifactId></project>",
+    )
+    .unwrap();
+
+    // Step 1 prints "Started build in 0.1 seconds" (must NOT flip state to Running)
+    // and exits 0; Step 2 prints "Started SystemApp in 1.2 seconds" and stays alive.
+    let win = "@echo off\r\n\
+        echo ARGS=%*\r\n\
+        echo CWD=%CD%\r\n\
+        echo %* | findstr /C:\"install\" >nul\r\n\
+        if %ERRORLEVEL%==0 (\r\n\
+            echo Started build in 0.1 seconds\r\n\
+            echo PREBUILD_OK\r\n\
+            exit /b 0\r\n\
+        )\r\n\
+        echo Started SystemApp in 1.2 seconds\r\n\
+        ping -n 30 127.0.0.1 >nul\r\n";
+    let unix = "#!/bin/sh\n\
+        echo \"ARGS=$*\"\n\
+        echo \"CWD=$(pwd)\"\n\
+        case \"$*\" in\n\
+          *install*)\n\
+            echo \"Started build in 0.1 seconds\"\n\
+            echo \"PREBUILD_OK\"\n\
+            exit 0\n\
+            ;;\n\
+        esac\n\
+        echo \"Started SystemApp in 1.2 seconds\"\n\
+        sleep 30\n";
+    let mvn = write_fake_mvn(&bin, "fake-mvn", win, unix);
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: tmp.clone(),
+        version: "17".into(),
+        java: tmp.join("java"),
+        origin: Origin::Env,
+    };
+    let project = Project {
+        name: "system-start".into(),
+        path: start.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("com.example.SystemApp".into()),
+        java_version: Some(17),
+        launch_configs: vec![launch_config("spring-boot:run", "auto")],
+        origin: Origin::Project,
+    };
+    let cfg = Config::default();
+    let mut runner = Runner::new(200);
+    let id = runner
+        .launch(&project, &project.launch_configs[0], &jdk, Some(&mvn), &cfg)
+        .unwrap();
+    let step1_pid = runner.managed[&id].pid;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_pid_update = false;
+    while Instant::now() < deadline {
+        let poll = runner.poll();
+        if poll
+            .pid_updates
+            .iter()
+            .any(|(old, new)| *old == step1_pid && *new != step1_pid)
+        {
+            saw_pid_update = true;
+        }
+        if runner.managed[&id].state == RunState::Running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let logs = runner.logs_for(&id);
+    assert_eq!(
+        runner.managed[&id].state,
+        RunState::Running,
+        "logs: {logs:#?}"
+    );
+    assert!(
+        saw_pid_update,
+        "Step 1 -> Step 2 transition must report new PID; logs: {logs:#?}"
+    );
+    assert_ne!(runner.managed[&id].pid, step1_pid);
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("-pl cloud/system-start -am"))
+    );
+    assert!(logs.iter().any(|l| l.contains("PREBUILD_OK")));
+    assert!(logs.iter().any(|l| l.contains("[pre-build succeeded]")));
+    assert!(logs.iter().any(|l| l.contains("spring-boot:run")));
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("Started SystemApp in 1.2 seconds"))
+    );
+
+    runner.stop(&id).unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn runner_two_stage_stops_on_prebuild_failure() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!("tspb-twostage-fail-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let root = tmp.join("repo");
+    let start = root.join("system-start");
+    let bin = tmp.join("bin");
+    fs::create_dir_all(&start).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modules><module>system-start</module></modules></project>",
+    )
+    .unwrap();
+    fs::write(
+        start.join("pom.xml"),
+        "<project><artifactId>system-start</artifactId></project>",
+    )
+    .unwrap();
+
+    let win = "@echo off\r\n\
+        echo %* | findstr /C:\"install\" >nul\r\n\
+        if %ERRORLEVEL%==0 (\r\n\
+            echo [ERROR] compilation error in synergy-system-biz\r\n\
+            exit /b 1\r\n\
+        )\r\n\
+        echo SHOULD_NEVER_RUN\r\n";
+    let unix = "#!/bin/sh\n\
+        case \"$*\" in\n\
+          *install*)\n\
+            echo \"[ERROR] compilation error in synergy-system-biz\"\n\
+            exit 1\n\
+            ;;\n\
+        esac\n\
+        echo \"SHOULD_NEVER_RUN\"\n";
+    let mvn = write_fake_mvn(&bin, "fake-mvn-fail", win, unix);
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: tmp.clone(),
+        version: "17".into(),
+        java: tmp.join("java"),
+        origin: Origin::Env,
+    };
+    let project = Project {
+        name: "system-start".into(),
+        path: start.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("com.example.SystemApp".into()),
+        java_version: Some(17),
+        launch_configs: vec![launch_config("spring-boot:run", "auto")],
+        origin: Origin::Project,
+    };
+    let mut runner = Runner::new(200);
+    let id = runner
+        .launch(
+            &project,
+            &project.launch_configs[0],
+            &jdk,
+            Some(&mvn),
+            &Config::default(),
+        )
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        runner.poll();
+        if runner.managed[&id].state == RunState::Failed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(runner.managed[&id].state, RunState::Failed);
+    let logs = runner.logs_for(&id);
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("compilation error in synergy-system-biz"))
+    );
+    assert!(logs.iter().any(|l| l.contains("[pre-build failed:")));
+    assert!(!logs.iter().any(|l| l.contains("SHOULD_NEVER_RUN")));
+
+    let _ = runner.stop(&id);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn runner_skips_prebuild_when_disabled_in_config() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!("tspb-twostage-off-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let root = tmp.join("repo");
+    let start = root.join("system-start");
+    let bin = tmp.join("bin");
+    fs::create_dir_all(&start).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modules><module>system-start</module></modules></project>",
+    )
+    .unwrap();
+    fs::write(
+        start.join("pom.xml"),
+        "<project><artifactId>system-start</artifactId></project>",
+    )
+    .unwrap();
+
+    let win = "@echo off\r\n\
+        echo DIRECT_ARGS=%*\r\n\
+        echo Started DirectApp in 0.5 seconds\r\n\
+        ping -n 30 127.0.0.1 >nul\r\n";
+    let unix = "#!/bin/sh\n\
+        echo \"DIRECT_ARGS=$*\"\n\
+        echo \"Started DirectApp in 0.5 seconds\"\n\
+        sleep 30\n";
+    let mvn = write_fake_mvn(&bin, "fake-mvn-direct", win, unix);
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: tmp.clone(),
+        version: "17".into(),
+        java: tmp.join("java"),
+        origin: Origin::Env,
+    };
+    let project = Project {
+        name: "system-start".into(),
+        path: start.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("com.example.DirectApp".into()),
+        java_version: Some(17),
+        launch_configs: vec![launch_config("spring-boot:run", "auto")],
+        origin: Origin::Project,
+    };
+    let cfg = Config {
+        build_reactor_deps: false,
+        ..Config::default()
+    };
+    let mut runner = Runner::new(200);
+    let id = runner
+        .launch(&project, &project.launch_configs[0], &jdk, Some(&mvn), &cfg)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        runner.poll();
+        if runner.managed[&id].state == RunState::Running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(runner.managed[&id].state, RunState::Running);
+    let logs = runner.logs_for(&id);
+    assert!(!logs.iter().any(|l| l.contains("[pre-build]")));
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("DIRECT_ARGS=spring-boot:run"))
+    );
+
+    runner.stop(&id).unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+}

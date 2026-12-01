@@ -27,6 +27,10 @@ pub struct Config {
     /// List only modules that can actually be launched (own Spring Boot main
     /// class). Falls back to all Spring modules when a tree has none.
     pub launchable_only: bool,
+    /// In a multi-module Maven reactor, incrementally build & install upstream
+    /// dependencies (`mvn -pl <module> -am -DskipTests -Dspring-boot.repackage.skip=true install`)
+    /// before running `spring-boot:run` so edits in sibling modules take effect.
+    pub build_reactor_deps: bool,
 }
 
 impl Default for Config {
@@ -43,6 +47,7 @@ impl Default for Config {
             skip_jbr: false,
             strict_roots: true,
             launchable_only: true,
+            build_reactor_deps: true,
         }
     }
 }

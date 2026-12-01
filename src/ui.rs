@@ -542,7 +542,7 @@ fn keyword_style(text: &str) -> Style {
             Color::Yellow
         } else if lower.contains("started") || lower.contains("build success") {
             Color::Green
-        } else if text.contains("$ ") {
+        } else if text.contains("$ ") || text.contains("[pre-build") {
             Color::Cyan
         } else {
             Color::Reset

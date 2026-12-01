@@ -48,3 +48,9 @@ tick_ms = 250
 
 # Exclude the IDEA-bundled JetBrains Runtime (JBR) from the JDK list.
 skip_jbr = false
+
+# In a multi-module Maven repo, run an incremental upstream install
+# (`mvn -pl <module> -am -DskipTests -Dspring-boot.repackage.skip=true install`)
+# at the reactor root before `spring-boot:run`, so edits in sibling modules
+# (e.g. `*-api`, `*-biz`) are compiled and picked up on start/restart.
+build_reactor_deps = true

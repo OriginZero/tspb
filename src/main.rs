@@ -63,6 +63,9 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--all-modules") {
         cfg.launchable_only = false;
     }
+    if args.iter().any(|a| a == "--no-build-deps") {
+        cfg.build_reactor_deps = false;
+    }
     if let Some(d) = arg_value(&args, "--max-depth").and_then(|v| v.parse::<usize>().ok()) {
         cfg.max_depth = d;
     }
@@ -349,12 +352,13 @@ fn launch_cli(mut cfg: config::Config, args: &[String], pattern: &str) -> Result
             println!("  {}", h.trim());
         }
     }
+    let live_pid = app.runner.managed.get(&id).map(|m| m.pid).unwrap_or(pid);
     if detach {
         app.runner.detach_all();
-        println!("-- detached: pid {pid} left running --");
+        println!("-- detached: pid {live_pid} left running --");
     } else if app.runner.managed.contains_key(&id) {
         let _ = app.runner.stop(&id);
-        println!("-- stopped pid {pid} (use --detach to keep it running) --");
+        println!("-- stopped pid {live_pid} (use --detach to keep it running) --");
     }
     Ok(())
 }
@@ -489,6 +493,7 @@ fn print_cli_help() {
          --root DIR [DIR...]       index this tree instead of the current directory\n  \
          --wide                    index global roots plus IDEA recent projects\n  \
          --all-modules             also list non-launchable parent/library modules\n  \
+         --no-build-deps           skip pre-building Maven reactor dependencies before launch\n  \
          --max-depth N             project scan depth (default 6)\n  \
          --jdk SUBSTRING           force a JDK by name (overrides pom version matching)\n  \
          --watch-seconds N         log window for --launch (default 90)\n  \

@@ -330,6 +330,7 @@ A `mvnw` / `mvnw.cmd` wrapper in the project wins over a global Maven. Before la
 | `extra_args` | Arguments appended to every launch |
 | `log_capacity` / `tick_ms` | Log buffer lines / redraw interval |
 | `skip_jbr` | Exclude IDEA's bundled JBR |
+| `build_reactor_deps` | Default true: in multi-module Maven repos, incrementally install upstream reactor dependencies (`-pl <module> -am -B -DskipTests -Dspring-boot.repackage.skip=true install`) before `spring-boot:run`; `--no-build-deps` disables it |
 
 ## Known limitations
 
