@@ -4,6 +4,32 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-01
+
+### Added
+
+- **Automatic Maven multi-module reactor pre-build.** Launching or restarting a
+  Maven module inside a multi-module reactor now automatically runs an
+  incremental upstream build (`mvn -B -pl <module> -am -DskipTests
+  -Dspring-boot.repackage.skip=true install`) from the outermost enclosing
+  aggregator root before starting `spring-boot:run`, ensuring edits in sibling
+  modules (such as `*-api` / `*-biz`) are compiled and installed into the local
+  repository. Supports nested `<modules>` and `<profiles>/<profile>/<modules>`
+  chains while preserving `<activeByDefault>true</activeByDefault>` profiles,
+  and can be disabled via `build_reactor_deps = false` in `config.toml` or
+  `--no-build-deps` on the CLI.
+- **Live pre-build logs & stage status.** Pre-build output streams directly into
+  the `LOG` pane with cyan `[pre-build]` stage markers, `building deps` status
+  in `RUNNING` and the status bar, automatic PID handoff into `spring-boot:run`,
+  and immediate failure reporting if compilation fails.
+
+### Fixed
+
+- **Eliminated UI stutter on launch, stop, and periodic refresh.** Process
+  enumeration (`sysinfo` + `netstat`/`lsof`) now runs on a background worker
+  thread instead of blocking the main TUI event loop on launch/stop and every 3
+  seconds, so pressing `Enter` immediately switches to live build/startup logs.
+
 ## [0.3.3] - 2026-11-25
 
 ### Added
