@@ -296,10 +296,19 @@ fn tui_renders_every_mode_and_layout_without_panic() {
         Mode::ConfigPicker,
         Mode::ConfirmStop,
         Mode::ConfirmQuit,
+        Mode::LogMenu,
     ] {
         app.mode = mode;
+        if mode == Mode::LogMenu {
+            app.log_menu = Some(crate::app::LogContextMenu {
+                x: 20,
+                y: 20,
+                selected: 0,
+            });
+        }
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     }
+    app.log_menu = None;
     app.mode = Mode::Normal;
     for (zoom, sidebar, log) in [
         (Some(Focus::Log), false, true),
@@ -3108,4 +3117,307 @@ fn runner_skips_prebuild_when_disabled_in_config() {
 
     runner.stop(&id).unwrap();
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn idea_style_log_enter_blank_lines_and_right_click_clear_file_log() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    let tmp = std::env::temp_dir().join(format!("tspb-idea-log-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let mod_a = tmp.join("svc-a");
+    let logs = tmp.join("logs");
+    fs::create_dir_all(mod_a.join("src/main/resources")).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+
+    fs::write(
+        mod_a.join("src/main/resources/logback-spring.xml"),
+        "<configuration><property name=\"LOG_HOME\" value=\"../logs\" />\
+         <appender name=\"F\"><rollingPolicy><FileNamePattern>${LOG_HOME}/svc-a-%d.log</FileNamePattern></rollingPolicy></appender></configuration>",
+    )
+    .unwrap();
+    let log_file = logs.join("svc-a-2026-12-10.log");
+    fs::write(&log_file, "LINE_ONE\nLINE_TWO\n").unwrap();
+
+    let mut app = test_app();
+    app.cfg.scan_roots = vec![tmp.clone()];
+    app.inv.projects = vec![Project {
+        name: "svc-a".into(),
+        path: mod_a.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("com.example.AppA".into()),
+        java_version: Some(17),
+        launch_configs: vec![launch_config("auto", "auto")],
+        origin: Origin::Project,
+    }];
+    app.inv.running = vec![RunningApp {
+        pid: 31001,
+        ancestor_pids: vec![],
+        main_class: "com.example.AppA".into(),
+        name: "AppA".into(),
+        jdk_home: None,
+        work_dir: Some(mod_a),
+        ports: vec![8081],
+        cmdline: "java com.example.AppA".into(),
+        managed: false,
+        origin: Origin::System,
+    }];
+    app.rebuild_rows();
+    app.layer = Layer::Content;
+    app.focus = Focus::List;
+    app.selected = app
+        .rows
+        .iter()
+        .position(|r| r.group == "RUNNING" && r.label == "AppA")
+        .unwrap();
+    app.tick();
+
+    let id = app.current_log_id().expect("file log resolved");
+    assert_eq!(app.logs_for(&id), vec!["LINE_ONE", "LINE_TWO"]);
+
+    // Enter LOG pane and press Enter 3 times to insert 3 blank separator lines.
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+    app.handle(Action::Focus(2));
+    assert!(app.is_log_content());
+    for _ in 0..3 {
+        app.handle(Action::Enter);
+    }
+    assert!(app.log_follow);
+    assert_eq!(app.logs_for(&id), vec!["LINE_ONE", "LINE_TWO", "", "", ""]);
+    assert_eq!(app.log_cursor, 4);
+
+    // New log output arriving later must appear AFTER the 3 blank lines.
+    {
+        let mut f = OpenOptions::new().append(true).open(&log_file).unwrap();
+        writeln!(f, "LINE_THREE").unwrap();
+    }
+    app.file_logs.get_mut(&id).unwrap().last_read =
+        std::time::Instant::now() - std::time::Duration::from_secs(1);
+    app.tick();
+    assert_eq!(
+        app.logs_for(&id),
+        vec!["LINE_ONE", "LINE_TWO", "", "", "", "LINE_THREE"]
+    );
+
+    // Right-click inside the LOG pane opens the context menu; clicking Clear All clears it.
+    let log_rect = app.hitboxes.log;
+    app.handle(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: log_rect.x + 4,
+        row: log_rect.y + 2,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.mode, Mode::LogMenu);
+    terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+    let menu_rect = app.hitboxes.log_menu;
+    assert!(menu_rect.width > 0 && menu_rect.height > 2);
+
+    // First row inside the menu border is Clear All.
+    app.handle(Action::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: menu_rect.x + 2,
+        row: menu_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(app.logs_for(&id).is_empty());
+
+    // Subsequent poll must not resurrect cleared lines, only newly appended lines.
+    app.file_logs.get_mut(&id).unwrap().last_read =
+        std::time::Instant::now() - std::time::Duration::from_secs(1);
+    app.tick();
+    assert!(app.logs_for(&id).is_empty());
+
+    {
+        let mut f = OpenOptions::new().append(true).open(&log_file).unwrap();
+        writeln!(f, "AFTER_CLEAR").unwrap();
+    }
+    app.file_logs.get_mut(&id).unwrap().last_read =
+        std::time::Instant::now() - std::time::Duration::from_secs(1);
+    app.tick();
+    assert_eq!(app.logs_for(&id), vec!["AFTER_CLEAR"]);
+
+    // Verify Ctrl+L and Shift+C also translate to ClearLog and clear directly.
+    assert_eq!(
+        event::translate(
+            key(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            false,
+            false,
+            'b'
+        ),
+        Action::ClearLog
+    );
+    assert_eq!(
+        event::translate(
+            key(KeyCode::Char('C'), KeyModifiers::SHIFT),
+            false,
+            false,
+            'b'
+        ),
+        Action::ClearLog
+    );
+    app.handle(Action::ClearLog);
+    assert!(app.logs_for(&id).is_empty());
+
+    // Truncating/rotating the file recovers cleanly.
+    fs::write(&log_file, "ROTATED_LINE\n").unwrap();
+    app.file_logs.get_mut(&id).unwrap().last_read =
+        std::time::Instant::now() - std::time::Duration::from_secs(1);
+    app.tick();
+    assert_eq!(app.logs_for(&id), vec!["ROTATED_LINE"]);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn idea_style_shared_file_log_clear_and_blank_lines_are_per_pid() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("tspb-idea-shared-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let mod_a = tmp.join("svc-process");
+    let mod_b = tmp.join("svc-system");
+    let logs = tmp.join("logs");
+    fs::create_dir_all(mod_a.join("src/main/resources")).unwrap();
+    fs::create_dir_all(mod_b.join("src/main/resources")).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+
+    for m in [&mod_a, &mod_b] {
+        fs::write(
+            m.join("src/main/resources/logback-spring.xml"),
+            "<configuration><property name=\"LOG_HOME\" value=\"../logs\" />\
+             <appender name=\"F\"><rollingPolicy><FileNamePattern>${LOG_HOME}/jeecg-system-%d.log</FileNamePattern></rollingPolicy></appender></configuration>",
+        )
+        .unwrap();
+    }
+    fs::write(
+        logs.join("jeecg-system-2026-12-10.log"),
+        "\
+2026-12-10 10:00:00.000 [http-nio-7017-exec-1] INFO  ProcSvc - PROC_LINE\n\
+2026-12-10 10:00:01.000 [http-nio-7001-exec-1] INFO  SysSvc - SYS_LINE\n",
+    )
+    .unwrap();
+
+    let mut app = test_app();
+    app.cfg.scan_roots = vec![tmp.clone()];
+    app.inv.projects = vec![
+        Project {
+            name: "svc-process".into(),
+            path: mod_a.clone(),
+            build: BuildTool::Maven,
+            has_wrapper: false,
+            main_class: Some("org.jeecg.ProcessApp".into()),
+            java_version: Some(17),
+            launch_configs: vec![],
+            origin: Origin::Project,
+        },
+        Project {
+            name: "svc-system".into(),
+            path: mod_b.clone(),
+            build: BuildTool::Maven,
+            has_wrapper: false,
+            main_class: Some("org.jeecg.SystemApp".into()),
+            java_version: Some(17),
+            launch_configs: vec![],
+            origin: Origin::Project,
+        },
+    ];
+    app.inv.running = vec![
+        RunningApp {
+            pid: 20001,
+            ancestor_pids: vec![],
+            main_class: "org.jeecg.ProcessApp".into(),
+            name: "ProcessApp".into(),
+            jdk_home: None,
+            work_dir: Some(mod_a),
+            ports: vec![7017],
+            cmdline: "java org.jeecg.ProcessApp".into(),
+            managed: false,
+            origin: Origin::System,
+        },
+        RunningApp {
+            pid: 20002,
+            ancestor_pids: vec![],
+            main_class: "org.jeecg.SystemApp".into(),
+            name: "SystemApp".into(),
+            jdk_home: None,
+            work_dir: Some(mod_b),
+            ports: vec![7001],
+            cmdline: "java org.jeecg.SystemApp".into(),
+            managed: false,
+            origin: Origin::System,
+        },
+    ];
+    app.rebuild_rows();
+    app.layer = Layer::Content;
+    app.focus = Focus::List;
+    let row_proc = app
+        .rows
+        .iter()
+        .position(|r| r.group == "RUNNING" && r.label == "ProcessApp")
+        .unwrap();
+    let row_sys = app
+        .rows
+        .iter()
+        .position(|r| r.group == "RUNNING" && r.label == "SystemApp")
+        .unwrap();
+
+    app.selected = row_proc;
+    app.tick();
+    let id = app.current_log_id().unwrap();
+    app.handle(Action::Focus(2));
+    app.handle(Action::ClearLog);
+    app.handle(Action::Enter);
+    app.handle(Action::Enter);
+    assert_eq!(app.logs_for(&id), vec!["", ""]);
+
+    // Switching to SystemApp keeps its own lines intact.
+    app.handle(Action::Esc);
+    app.handle(Action::Focus(1));
+    app.handle(Action::Move(row_sys as i32 - row_proc as i32));
+    let sys_logs = app.logs_for(&id);
+    assert_eq!(sys_logs.len(), 1);
+    assert!(sys_logs[0].contains("SYS_LINE"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_log_enter_blank_lines_scroll_to_end_follow_and_clear() {
+    let (runner, id, tmp) = fake_log_runner();
+    let mut app = test_app();
+    app.runner = runner;
+    app.selected_log_id = Some(id.clone());
+
+    app.handle(Action::Focus(2));
+    let before = app.logs_for(&id).len();
+    assert!(before >= 3);
+
+    // Scroll up freezes follow; scrolling back down to the final line re-arms FOLLOW.
+    app.handle(Action::Vim('k'));
+    assert!(!app.log_follow);
+    app.handle(Action::Vim('j'));
+    assert!(app.log_follow);
+
+    // Enter inserts blank lines at the end without disturbing running state.
+    app.handle(Action::Enter);
+    app.handle(Action::Enter);
+    let after_enter = app.logs_for(&id);
+    assert_eq!(after_enter.len(), before + 2);
+    assert_eq!(after_enter[before], "");
+    assert_eq!(after_enter[before + 1], "");
+    assert!(app.log_follow);
+
+    // Clear removes all buffered lines.
+    app.handle(Action::ClearLog);
+    assert!(app.logs_for(&id).is_empty());
+    assert_eq!(app.log_cursor, 0);
+    assert!(app.log_follow);
+
+    let _ = app.runner.stop(&id);
+    let _ = std::fs::remove_dir_all(&tmp);
 }

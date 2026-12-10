@@ -255,13 +255,15 @@ The scrollbar on the right shows where the line cursor sits in the whole log, an
 
 | Key | Action |
 | --- | --- |
+| `Enter` | Insert blank separator line(s) at tail (IDEA-style) |
+| `C` / `Ctrl+L` / Right-click | Clear the active log / open the LOG context menu |
 | `y` | Copy the current line to the system clipboard |
 | `v` | Enter `VISUAL` line selection, extend with `j/k`, then `y` to copy the range |
 | `Y` | Copy the whole log |
 | `g` / `G` / `End` / `F` | First line / back to the live tail / back to the live tail |
 | `Esc` | Cancel VISUAL, or return to PANES |
 
-Copying uses the system clipboard (an X11 session keeps the clipboard owner until the program exits). When no clipboard is available (remote or headless session) the text is written to `tspb-clipboard.txt` in the temp directory and the path is shown in the status bar, so nothing is lost. The mouse wheel scrolls the LOG pane, and clicking any window enters its CONTENT layer directly.
+Copying uses the system clipboard (an X11 session keeps the clipboard owner until the program exits). When no clipboard is available (remote or headless session) the text is written to `tspb-clipboard.txt` in the temp directory and the path is shown in the status bar, so nothing is lost. The mouse wheel scrolls the LOG pane (scrolling back to the bottom re-arms `FOLLOW`), clicking a line moves the cursor there, right-clicking opens the LOG menu (`Clear All`, `Insert Blank Line`, `Copy Line`, `Copy All`, `Scroll to End`), and clicking any window enters its CONTENT layer directly.
 
 ### Prefix (default `ctrl+b`)
 

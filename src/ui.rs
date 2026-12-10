@@ -1,4 +1,4 @@
-use crate::app::{App, Focus, Layer, Mode, StatusFilter};
+use crate::app::{App, Focus, Layer, LogMenuItem, Mode, StatusFilter};
 use crate::model::{Origin, RowKind, RunState, View};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::prelude::*;
@@ -98,6 +98,7 @@ pub fn render(f: &mut Frame<'_>, app: &mut App) {
             "Stop all managed apps and quit?",
             "Enter = stop everything   Esc = cancel (q detaches without stopping)",
         ),
+        Mode::LogMenu => render_log_menu(f, full, app),
         _ => {}
     }
 }
@@ -581,7 +582,8 @@ pub(crate) fn visual_rows(raw_line: &str, content_width: usize) -> usize {
     rows.max(1)
 }
 
-fn render_log(f: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_log(f: &mut Frame<'_>, area: Rect, app: &mut App) {
+    app.log_line_rows.clear();
     let active = is_active(app, Focus::Log);
     let height = area.height.saturating_sub(2) as usize;
     let id = app.current_log_id();
@@ -696,9 +698,17 @@ fn render_log(f: &mut Frame<'_>, area: Rect, app: &App) {
                 overlay = overlay.add_modifier(Modifier::REVERSED);
             }
             if overlay != Style::default() {
-                for span in &mut spans {
-                    span.style = span.style.patch(overlay);
+                if spans.is_empty() || (spans.len() == 1 && spans[0].content.is_empty()) {
+                    spans = vec![Span::styled(" ".to_string(), overlay)];
+                } else {
+                    for span in &mut spans {
+                        span.style = span.style.patch(overlay);
+                    }
                 }
+            }
+            let vrows = visual_rows(text, content_width);
+            for _ in 0..vrows {
+                app.log_line_rows.push(abs);
             }
             let marker = if active && abs == app.log_cursor {
                 Span::styled("▸", Style::default().fg(PICKED))
@@ -750,10 +760,10 @@ fn render_log(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
     let hint = if active {
         format!(
-            " {mode} {pos}/{total} · j/k line · h/l page · v select · y yank · Y all · g/G ends · Esc panes "
+            " {mode} {pos}/{total} · j/k line · Enter blank · C/R-click clear · v/y/Y copy · G tail · Esc "
         )
     } else {
-        format!(" {mode} {pos}/{total} · pick LOG (j) then Enter to scroll / copy ")
+        format!(" {mode} {pos}/{total} · pick LOG (j) then Enter / R-click ")
     };
     let block = Block::bordered()
         .title(pane_title(app, Focus::Log, &title))
@@ -797,7 +807,7 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &App) {
             }
             Focus::Sidebar => " WORKSPACES: j/k switch view · Enter act · z full · Esc panes ",
             Focus::Log => {
-                " LOG: j/k line · h/l page · v select · y yank · Y all · g/G ends · z full · Esc "
+                " LOG: j/k line · Enter blank · C/R-click clear · v/y/Y copy · G tail · z full · Esc "
             }
         },
     };
@@ -828,7 +838,7 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 fn render_help(f: &mut Frame<'_>, full: Rect, app: &App) {
-    let area = centered(full, 88, 34);
+    let area = centered(full, 88, 36);
     f.render_widget(Clear, area);
     let prefix = format!("ctrl+{}", app.prefix_char);
     let text = vec![
@@ -848,6 +858,11 @@ fn render_help(f: &mut Frame<'_>, full: Rect, app: &App) {
         k("Esc", "back to PANES (cancels VISUAL first)"),
         s(""),
         h("  LOG: copy + scrollbar"),
+        k("Enter", "insert blank separator line(s) at tail"),
+        k(
+            "C / Ctrl+L / R-click",
+            "clear log / open IDEA-style LOG menu",
+        ),
         k("v", "VISUAL: anchor a line selection (j/k extends)"),
         k("y / Y", "yank line(s) / whole log to system clipboard"),
         k(
@@ -1036,6 +1051,53 @@ fn render_confirm(f: &mut Frame<'_>, full: Rect, title: &str, body: &str) {
         ),
         area,
     );
+}
+
+fn render_log_menu(f: &mut Frame<'_>, full: Rect, app: &mut App) {
+    let Some(menu) = app.log_menu else {
+        return;
+    };
+    let w = 28u16.min(full.width.max(4));
+    let h = (LogMenuItem::ALL.len() as u16 + 2).min(full.height.max(3));
+    let x = menu.x.min(full.x + full.width.saturating_sub(w));
+    let y = menu.y.min(full.y + full.height.saturating_sub(h));
+    let area = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    app.hitboxes.log_menu = area;
+    f.render_widget(Clear, area);
+
+    let has_selection = app.visual_anchor.is_some();
+    let inner_w = w.saturating_sub(4) as usize;
+    let items: Vec<ListItem> = LogMenuItem::ALL
+        .iter()
+        .map(|item| {
+            let label = item.label(has_selection);
+            let shortcut = item.shortcut();
+            let pad = inner_w.saturating_sub(label.len() + shortcut.len()).max(1);
+            ListItem::new(Line::from(vec![
+                Span::raw(label),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(shortcut, Style::default().fg(DIM)),
+            ]))
+        })
+        .collect();
+    let widget = List::new(items)
+        .block(
+            Block::bordered()
+                .title(" LOG ")
+                .border_style(Style::default().fg(ACCENT)),
+        )
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default();
+    state.select(Some(
+        menu.selected.min(LogMenuItem::ALL.len().saturating_sub(1)),
+    ));
+    f.render_stateful_widget(widget, area, &mut state);
 }
 
 fn truncate(s: &str, max: usize) -> String {

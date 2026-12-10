@@ -368,6 +368,27 @@ impl Runner {
             })
             .unwrap_or_default()
     }
+
+    /// Clear all buffered log lines for a managed process (IDEA-style Clear All).
+    pub fn clear_logs(&self, id: &str) {
+        if let Some(m) = self.managed.get(id)
+            && let Ok(mut guard) = m.logs.lock()
+        {
+            guard.clear();
+        }
+    }
+
+    /// Append a blank separator line to a managed log buffer (IDEA-style Enter).
+    pub fn push_blank_line(&self, id: &str) {
+        if let Some(m) = self.managed.get(id)
+            && let Ok(mut guard) = m.logs.lock()
+        {
+            while guard.len() >= self.capacity.max(1) {
+                guard.pop_front();
+            }
+            guard.push_back(String::new());
+        }
+    }
 }
 
 pub(crate) fn build_invocation(

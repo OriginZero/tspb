@@ -56,6 +56,8 @@ pub enum Action {
     CopyLine,
     /// `Y`: yank every line of the log.
     CopyAll,
+    /// `C` / `Ctrl+L`: clear the active log stream.
+    ClearLog,
     Mouse(MouseEvent),
 }
 
@@ -145,6 +147,7 @@ fn translate_key(k: KeyEvent, prefix_active: bool, editing: bool, prefix_char: c
             KeyCode::Char('d') => Action::PageDown,
             KeyCode::Char('u') => Action::PageUp,
             KeyCode::Char('b') => Action::PageUp,
+            KeyCode::Char('l') => Action::ClearLog,
             _ => Action::None,
         };
     }
@@ -173,6 +176,7 @@ fn translate_key(k: KeyEvent, prefix_active: bool, editing: bool, prefix_char: c
         KeyCode::Char('J') => Action::JdkPicker,
         KeyCode::Char('M') => Action::MavenPicker,
         KeyCode::Char('c') => Action::ConfigPicker,
+        KeyCode::Char('C') => Action::ClearLog,
         KeyCode::Char('v') => Action::Visual,
         // Full screen the window under the cursor; App decides per layer.
         KeyCode::Char('z') => Action::Vim('z'),

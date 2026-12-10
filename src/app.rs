@@ -7,7 +7,8 @@ use anyhow::Result;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -52,6 +53,7 @@ pub enum Mode {
     ConfigPicker,
     ConfirmStop,
     ConfirmQuit,
+    LogMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,17 +92,71 @@ impl StatusFilter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogMenuItem {
+    ClearAll,
+    InsertBlankLine,
+    CopyLine,
+    CopyAll,
+    FollowTail,
+}
+
+impl LogMenuItem {
+    pub const ALL: [Self; 5] = [
+        Self::ClearAll,
+        Self::InsertBlankLine,
+        Self::CopyLine,
+        Self::CopyAll,
+        Self::FollowTail,
+    ];
+
+    pub fn label(self, has_selection: bool) -> &'static str {
+        match self {
+            Self::ClearAll => "Clear All",
+            Self::InsertBlankLine => "Insert Blank Line",
+            Self::CopyLine if has_selection => "Copy Selection",
+            Self::CopyLine => "Copy Line",
+            Self::CopyAll => "Copy All",
+            Self::FollowTail => "Scroll to End",
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::ClearAll => "C",
+            Self::InsertBlankLine => "Enter",
+            Self::CopyLine => "y",
+            Self::CopyAll => "Y",
+            Self::FollowTail => "G",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogContextMenu {
+    pub x: u16,
+    pub y: u16,
+    pub selected: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hitboxes {
     pub sidebar: Rect,
     pub list: Rect,
     pub detail: Rect,
     pub log: Rect,
+    pub log_menu: Rect,
 }
 
 pub struct LineEntry {
     pub row: Option<usize>,
     pub group: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileLogLine {
+    pub seq: u64,
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -110,7 +166,15 @@ pub struct FileLogState {
     pub last_read: Instant,
     pub last_len: u64,
     pub last_modified: Option<SystemTime>,
-    pub lines: Vec<String>,
+    pub ended_with_newline: bool,
+    pub next_seq: u64,
+    pub lines: VecDeque<FileLogLine>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FileLogOverlay {
+    pub cleared_before_seq: u64,
+    pub blank_seqs: Vec<u64>,
 }
 
 pub type LogFileCache = RefCell<HashMap<(Option<usize>, Option<u32>), (Instant, Option<PathBuf>)>>;
@@ -146,6 +210,7 @@ pub struct App {
     pub selected_log_id: Option<String>,
     pub selected_log_pid: Option<u32>,
     pub file_logs: HashMap<String, FileLogState>,
+    pub file_log_overlays: HashMap<(String, Option<u32>), FileLogOverlay>,
     log_file_cache: LogFileCache,
     pub log_follow: bool,
     pub log_scroll: usize,
@@ -160,6 +225,10 @@ pub struct App {
     pub clipboard: Option<String>,
     /// Number of visible log lines, written by the renderer each frame.
     pub log_view_height: usize,
+    /// Maps each visual row inside the LOG pane content area to a raw log line index.
+    pub log_line_rows: Vec<usize>,
+    /// Right-click IDEA-style context menu state for the LOG pane.
+    pub log_menu: Option<LogContextMenu>,
     /// Current scroll offset of the ITEMS list widget, written by the renderer.
     pub list_scroll_offset: usize,
     pub message: String,
@@ -224,6 +293,7 @@ impl App {
             selected_log_id: None,
             selected_log_pid: None,
             file_logs: HashMap::new(),
+            file_log_overlays: HashMap::new(),
             log_file_cache: RefCell::new(HashMap::new()),
             log_follow: true,
             log_scroll: 0,
@@ -233,6 +303,8 @@ impl App {
             visual_anchor: None,
             clipboard: None,
             log_view_height: 10,
+            log_line_rows: Vec::new(),
+            log_menu: None,
             list_scroll_offset: 0,
             message: String::new(),
             scan_root: cfg.effective_root(),
@@ -848,15 +920,38 @@ impl App {
         }
     }
 
-    fn read_raw_file_lines(&self, id: &str) -> Option<Vec<String>> {
+    fn read_raw_file_entries(&self, id: &str) -> Option<Vec<FileLogLine>> {
         let path_str = id.strip_prefix("file://")?;
+        let cleared_before = self
+            .file_log_overlays
+            .get(&(id.to_string(), self.active_log_pid()))
+            .map_or(0, |o| o.cleared_before_seq);
         if let Some(state) = self.file_logs.get(id) {
-            return Some(state.lines.clone());
+            return Some(
+                state
+                    .lines
+                    .iter()
+                    .filter(|l| l.seq >= cleared_before)
+                    .cloned()
+                    .collect(),
+            );
         }
-        Some(crate::scan::project::read_file_tail(Path::new(path_str), 2000).unwrap_or_default())
+        let max_lines = self.cfg.log_capacity.max(2000);
+        let tail = crate::scan::project::read_file_tail(Path::new(path_str), max_lines)
+            .unwrap_or_default();
+        Some(
+            tail.into_iter()
+                .enumerate()
+                .filter(|(i, _)| (*i as u64) >= cleared_before)
+                .map(|(i, text)| FileLogLine {
+                    seq: i as u64,
+                    text,
+                })
+                .collect(),
+        )
     }
 
-    fn filter_shared_lines(&self, id: &str, raw: &[String]) -> Option<Vec<String>> {
+    fn filter_shared_entries(&self, id: &str, raw: &[FileLogLine]) -> Option<Vec<FileLogLine>> {
         let peers = self.shared_file_peers(id);
         if peers.len() < 2 {
             return None;
@@ -867,40 +962,71 @@ impl App {
         let mut out = Vec::new();
         let mut active_owner: Option<u32> = None;
 
-        for line in raw {
-            let timestamped = starts_with_log_timestamp(line);
+        for entry in raw {
+            let timestamped = starts_with_log_timestamp(&entry.text);
             if !timestamped {
                 if active_owner == Some(target_pid) {
-                    out.push(line.clone());
+                    out.push(entry.clone());
                 }
                 continue;
             }
-            active_owner = classify_shared_line(line, target_idx, &matchers);
+            active_owner = classify_shared_line(&entry.text, target_idx, &matchers);
             if active_owner == Some(target_pid) {
-                out.push(line.clone());
+                out.push(entry.clone());
             }
         }
         Some(out)
     }
 
+    fn file_blank_seqs(&self, id: &str) -> &[u64] {
+        self.file_log_overlays
+            .get(&(id.to_string(), self.active_log_pid()))
+            .map(|o| o.blank_seqs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn merge_file_blanks(&self, id: &str, entries: Vec<FileLogLine>) -> Vec<String> {
+        let blanks = self.file_blank_seqs(id);
+        if blanks.is_empty() {
+            return entries.into_iter().map(|e| e.text).collect();
+        }
+        let mut out = Vec::with_capacity(entries.len() + blanks.len());
+        let mut bi = 0;
+        for entry in entries {
+            while bi < blanks.len() && blanks[bi] <= entry.seq {
+                out.push(String::new());
+                bi += 1;
+            }
+            out.push(entry.text);
+        }
+        while bi < blanks.len() {
+            out.push(String::new());
+            bi += 1;
+        }
+        out
+    }
+
     pub fn shared_log_counts(&self, id: &str) -> Option<(usize, usize)> {
-        let raw = self.read_raw_file_lines(id)?;
-        let filtered = self.filter_shared_lines(id, &raw)?;
-        Some((filtered.len(), raw.len()))
+        let raw = self.read_raw_file_entries(id)?;
+        let filtered = self.filter_shared_entries(id, &raw)?;
+        let blanks = self.file_blank_seqs(id).len();
+        Some((filtered.len() + blanks, raw.len() + blanks))
     }
 
     pub fn logs_for(&self, id: &str) -> Vec<String> {
-        if let Some(raw) = self.read_raw_file_lines(id) {
-            return self.filter_shared_lines(id, &raw).unwrap_or(raw);
+        if let Some(raw) = self.read_raw_file_entries(id) {
+            let entries = self.filter_shared_entries(id, &raw).unwrap_or(raw);
+            return self.merge_file_blanks(id, entries);
         }
         self.runner.logs_for(id)
     }
 
     pub fn log_len_of(&self, id: &str) -> usize {
-        if let Some(raw) = self.read_raw_file_lines(id) {
-            return self
-                .filter_shared_lines(id, &raw)
+        if let Some(raw) = self.read_raw_file_entries(id) {
+            let count = self
+                .filter_shared_entries(id, &raw)
                 .map_or(raw.len(), |f| f.len());
+            return count + self.file_blank_seqs(id).len();
         }
         self.runner.log_len(id)
     }
@@ -934,6 +1060,7 @@ impl App {
             Mode::Help => self.handle_help(action),
             Mode::JdkPicker | Mode::MavenPicker | Mode::ConfigPicker => self.handle_picker(action),
             Mode::ConfirmStop | Mode::ConfirmQuit => self.handle_confirm(action),
+            Mode::LogMenu => self.handle_log_menu(action),
         }
     }
 
@@ -949,6 +1076,8 @@ impl App {
             Action::Enter => {
                 if self.layer == Layer::Panes {
                     self.enter_pane(self.hover.unwrap_or(Focus::List));
+                } else if self.is_log_content() {
+                    self.insert_log_blank_line();
                 } else {
                     self.primary_action();
                 }
@@ -973,6 +1102,7 @@ impl App {
             Action::CopyLine | Action::CopyAll if self.is_log_content() => {
                 return self.copy_log(action == Action::CopyAll);
             }
+            Action::ClearLog if self.is_log_content() => return self.clear_log(),
             Action::Goto | Action::Home if self.is_log_content() => {
                 return self.log_jump(0, false);
             }
@@ -1169,6 +1299,11 @@ impl App {
             Action::CopyLine | Action::CopyAll => {
                 self.message = "yank needs the LOG window - pick LOG with j, then Enter".into();
             }
+            Action::ClearLog => {
+                self.message =
+                    "clear needs the LOG window - pick LOG with j, then Enter (or right-click LOG)"
+                        .into();
+            }
         }
     }
 
@@ -1339,6 +1474,7 @@ impl App {
                         Ok(()) => {
                             self.reset_log_stream();
                             self.file_logs.retain(|_, s| s.pid != Some(pid));
+                            self.file_log_overlays.retain(|(_, p), _| *p != Some(pid));
                             self.inv.running.retain(|a| a.pid != pid);
                             self.rebuild_rows();
                             self.message = format!("sent stop to pid {pid}");
@@ -1353,6 +1489,89 @@ impl App {
                 let _ = self.stop_managed(&id);
             }
             self.should_quit = true;
+        }
+    }
+
+    fn close_log_menu(&mut self) {
+        self.log_menu = None;
+        if self.mode == Mode::LogMenu {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    fn execute_log_menu_item(&mut self, item: LogMenuItem) {
+        self.close_log_menu();
+        match item {
+            LogMenuItem::ClearAll => self.clear_log(),
+            LogMenuItem::InsertBlankLine => self.insert_log_blank_line(),
+            LogMenuItem::CopyLine => self.copy_log(false),
+            LogMenuItem::CopyAll => self.copy_log(true),
+            LogMenuItem::FollowTail => {
+                let last = self.log_len().saturating_sub(1);
+                self.log_jump(last, true);
+            }
+        }
+    }
+
+    fn handle_log_menu(&mut self, action: Action) {
+        match action {
+            Action::Move(d) => {
+                if let Some(menu) = &mut self.log_menu {
+                    menu.selected = clamp_move(menu.selected, d, LogMenuItem::ALL.len());
+                }
+            }
+            Action::Enter => {
+                let item = self
+                    .log_menu
+                    .and_then(|m| LogMenuItem::ALL.get(m.selected).copied())
+                    .unwrap_or(LogMenuItem::ClearAll);
+                self.execute_log_menu_item(item);
+            }
+            Action::Esc => self.close_log_menu(),
+            // Shortcut keys work directly while the right-click menu is open.
+            Action::ClearLog | Action::ConfigPicker => {
+                self.execute_log_menu_item(LogMenuItem::ClearAll);
+            }
+            Action::CopyLine => self.execute_log_menu_item(LogMenuItem::CopyLine),
+            Action::CopyAll => self.execute_log_menu_item(LogMenuItem::CopyAll),
+            Action::End | Action::Goto => self.execute_log_menu_item(LogMenuItem::FollowTail),
+            Action::Mouse(m) => {
+                let (x, y) = (m.column, m.row);
+                match m.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let rect = self.hitboxes.log_menu;
+                        if in_rect(rect, x, y) {
+                            if y > rect.y && y + 1 < rect.y + rect.height {
+                                let idx = (y - rect.y - 1) as usize;
+                                if let Some(&item) = LogMenuItem::ALL.get(idx) {
+                                    self.execute_log_menu_item(item);
+                                }
+                            }
+                        } else {
+                            self.close_log_menu();
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        if in_rect(self.hitboxes.log, x, y) {
+                            self.log_menu = Some(LogContextMenu { x, y, selected: 0 });
+                        } else {
+                            self.close_log_menu();
+                        }
+                    }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let d = if m.kind == MouseEventKind::ScrollUp {
+                            -1
+                        } else {
+                            1
+                        };
+                        if let Some(menu) = &mut self.log_menu {
+                            menu.selected = clamp_move(menu.selected, d, LogMenuItem::ALL.len());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1482,7 +1701,7 @@ impl App {
             }
             self.sync_log_view();
             self.message = format!(
-                "LOG · {} · j/k line · h/l page · v select · y yank · Y all · G tail",
+                "LOG · {} · j/k line · Enter blank · C/R-click clear · v/y/Y copy · G tail",
                 if self.log_follow { "FOLLOW" } else { "SCROLL" }
             );
         } else {
@@ -1533,10 +1752,57 @@ impl App {
             self.message = "no log lines yet - start an app first".into();
             return;
         }
-        self.log_follow = false;
         let cur = self.log_cursor.min(total - 1) as i64;
-        self.log_cursor = (cur + d as i64).clamp(0, total as i64 - 1) as usize;
+        let next = (cur + d as i64).clamp(0, total as i64 - 1) as usize;
+        self.log_cursor = next;
+        // Scrolling up freezes the viewport; scrolling back down to the final
+        // line re-arms FOLLOW (unless extending a visual selection).
+        self.log_follow = d > 0 && self.visual_anchor.is_none() && next + 1 == total;
         self.sync_log_view();
+    }
+
+    fn insert_log_blank_line(&mut self) {
+        let Some(id) = self.current_log_id() else {
+            self.message = "no active log stream".into();
+            return;
+        };
+        if id.starts_with("file://") {
+            self.ensure_file_log_loaded(&id);
+            let next_seq = self.file_logs.get(&id).map_or(0, |s| s.next_seq);
+            let key = (id, self.active_log_pid());
+            self.file_log_overlays
+                .entry(key)
+                .or_default()
+                .blank_seqs
+                .push(next_seq);
+        } else {
+            self.runner.push_blank_line(&id);
+        }
+        self.visual_anchor = None;
+        self.log_follow = true;
+        self.sync_log_view();
+    }
+
+    pub fn clear_log(&mut self) {
+        let Some(id) = self.current_log_id() else {
+            self.message = "no active log stream".into();
+            return;
+        };
+        if id.starts_with("file://") {
+            self.ensure_file_log_loaded(&id);
+            let next_seq = self.file_logs.get(&id).map_or(0, |s| s.next_seq);
+            let key = (id, self.active_log_pid());
+            let overlay = self.file_log_overlays.entry(key).or_default();
+            overlay.cleared_before_seq = next_seq;
+            overlay.blank_seqs.clear();
+        } else {
+            self.runner.clear_logs(&id);
+        }
+        self.visual_anchor = None;
+        self.log_follow = true;
+        self.log_scroll = 0;
+        self.log_cursor = 0;
+        self.message = "log cleared".into();
     }
 
     fn log_page(&mut self, d: i32) {
@@ -1942,6 +2208,8 @@ impl App {
             s.pid
                 .is_some_and(|p| self.inv.running.iter().any(|a| a.pid == p))
         });
+        self.file_log_overlays
+            .retain(|(_, pid), _| pid.is_none_or(|p| self.inv.running.iter().any(|a| a.pid == p)));
         if let Some(id) = self.selected_log_id.as_deref()
             && id.starts_with("file://")
             && !self.is_live_file_log(id)
@@ -1950,10 +2218,20 @@ impl App {
         }
     }
 
+    fn ensure_file_log_loaded(&mut self, id: &str) {
+        if !self.file_logs.contains_key(id) {
+            self.load_or_update_file_log(id, true);
+        }
+    }
+
     fn poll_file_logs(&mut self) {
         let Some(id) = self.current_log_id() else {
             return;
         };
+        self.load_or_update_file_log(&id, false);
+    }
+
+    fn load_or_update_file_log(&mut self, id: &str, force_now: bool) {
         let Some(path_str) = id.strip_prefix("file://") else {
             return;
         };
@@ -1962,40 +2240,110 @@ impl App {
             _ => None,
         });
         let now = Instant::now();
-        let (should_read, path) = match self.file_logs.get(&id) {
-            Some(state) => {
-                let should = if state.last_read.elapsed() >= Duration::from_millis(250) {
-                    let meta = std::fs::metadata(&state.path).ok();
-                    let current_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                    let current_mod = meta.and_then(|m| m.modified().ok());
-                    current_len != state.last_len || current_mod != state.last_modified
-                } else {
-                    false
-                };
-                (should, state.path.clone())
-            }
-            None => (true, PathBuf::from(path_str)),
-        };
+        let max_lines = self.cfg.log_capacity.max(2000);
 
-        if should_read && let Ok(lines) = crate::scan::project::read_file_tail(&path, 2000) {
+        if let Some(state) = self.file_logs.get_mut(id) {
+            if let Some(pid) = row_pid {
+                state.pid = Some(pid);
+            }
+            if !force_now && state.last_read.elapsed() < Duration::from_millis(250) {
+                return;
+            }
+            let meta = std::fs::metadata(&state.path).ok();
+            let current_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let current_mod = meta.and_then(|m| m.modified().ok());
+            if current_len == state.last_len && current_mod == state.last_modified {
+                state.last_read = now;
+                return;
+            }
+            if current_len > state.last_len
+                && current_len - state.last_len <= 2 * 1024 * 1024
+                && let Ok(mut file) = std::fs::File::open(&state.path)
+                && file.seek(SeekFrom::Start(state.last_len)).is_ok()
+            {
+                let mut buf = Vec::new();
+                if file.read_to_end(&mut buf).is_ok() {
+                    let mut slice = buf.as_slice();
+                    if !state.ended_with_newline {
+                        if let Some(rest) = slice.strip_prefix(b"\r\n") {
+                            slice = rest;
+                        } else if let Some(rest) = slice.strip_prefix(b"\n") {
+                            slice = rest;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(slice);
+                    for line in text.lines() {
+                        state.lines.push_back(FileLogLine {
+                            seq: state.next_seq,
+                            text: line.to_string(),
+                        });
+                        state.next_seq += 1;
+                    }
+                    while state.lines.len() > max_lines {
+                        state.lines.pop_front();
+                    }
+                    state.ended_with_newline = buf.ends_with(b"\n");
+                    state.last_len = current_len;
+                    state.last_modified = current_mod;
+                    state.last_read = now;
+                    if let Some(min_seq) = state.lines.front().map(|l| l.seq) {
+                        for ((oid, _), overlay) in &mut self.file_log_overlays {
+                            if oid == id && min_seq > overlay.cleared_before_seq {
+                                overlay.blank_seqs.retain(|&s| s >= min_seq);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+
+            if let Ok(lines) = crate::scan::project::read_file_tail(&state.path, max_lines) {
+                let ended = file_ends_with_newline(&state.path, current_len);
+                let mut entries = VecDeque::with_capacity(lines.len());
+                for text in lines {
+                    entries.push_back(FileLogLine {
+                        seq: state.next_seq,
+                        text,
+                    });
+                    state.next_seq += 1;
+                }
+                state.lines = entries;
+                state.ended_with_newline = ended;
+                state.last_len = current_len;
+                state.last_modified = current_mod;
+                state.last_read = now;
+            }
+            return;
+        }
+
+        let path = PathBuf::from(path_str);
+        if let Ok(lines) = crate::scan::project::read_file_tail(&path, max_lines) {
             let meta = std::fs::metadata(&path).ok();
             let current_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let current_mod = meta.and_then(|m| m.modified().ok());
+            let ended = file_ends_with_newline(&path, current_len);
+            let mut next_seq = 0u64;
+            let mut entries = VecDeque::with_capacity(lines.len());
+            for text in lines {
+                entries.push_back(FileLogLine {
+                    seq: next_seq,
+                    text,
+                });
+                next_seq += 1;
+            }
             self.file_logs.insert(
-                id.clone(),
+                id.to_string(),
                 FileLogState {
                     pid: row_pid,
                     path,
                     last_read: now,
                     last_len: current_len,
                     last_modified: current_mod,
-                    lines,
+                    ended_with_newline: ended,
+                    next_seq,
+                    lines: entries,
                 },
             );
-        } else if let Some(pid) = row_pid
-            && let Some(state) = self.file_logs.get_mut(&id)
-        {
-            state.pid = Some(pid);
         }
     }
 
@@ -2116,7 +2464,28 @@ impl App {
                     self.enter_pane(Focus::List);
                 } else if in_rect(self.hitboxes.log, x, y) {
                     self.enter_pane(Focus::Log);
+                    let rect = self.hitboxes.log;
+                    if y > rect.y && y + 1 < rect.y + rect.height && !self.log_line_rows.is_empty()
+                    {
+                        let rel_y = (y - rect.y - 1) as usize;
+                        let total = self.log_len();
+                        if let Some(&line_idx) = self.log_line_rows.get(rel_y)
+                            && line_idx + 1 < total
+                        {
+                            self.log_follow = false;
+                            self.log_cursor = line_idx;
+                            self.sync_log_view();
+                        } else if total > 0 {
+                            self.log_follow = true;
+                            self.sync_log_view();
+                        }
+                    }
                 }
+            }
+            MouseEventKind::Down(MouseButton::Right) if in_rect(self.hitboxes.log, x, y) => {
+                self.enter_pane(Focus::Log);
+                self.log_menu = Some(LogContextMenu { x, y, selected: 0 });
+                self.mode = Mode::LogMenu;
             }
             _ => {}
         }
@@ -2363,4 +2732,18 @@ fn classify_shared_line(line: &str, target_idx: usize, matchers: &[SharedMatcher
         return Some(target_pid);
     }
     None
+}
+
+fn file_ends_with_newline(path: &Path, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return true;
+    };
+    if file.seek(SeekFrom::Start(len - 1)).is_err() {
+        return true;
+    }
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte).is_ok_and(|()| byte[0] == b'\n')
 }
