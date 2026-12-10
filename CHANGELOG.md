@@ -4,6 +4,26 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-10
+
+### Added
+
+- **IDEA-style `LOG` right-click context menu & Clear All.** Right-clicking
+  inside the `LOG` pane opens a popup menu (`Clear All`, `Insert Blank Line`,
+  `Copy Line`/`Copy Selection`, `Copy All`, `Scroll to End`); pressing `C` or
+  `Ctrl+L` inside `LOG` also clears the active stream immediately.
+- **Pressing `Enter` in `LOG` inserts blank separator lines.** Pressing `Enter`
+  inside `CONTENT:LOG` appends empty separator lines at the tail and stays in
+  `FOLLOW` mode, matching IntelliJ IDEA's console workflow. For external
+  `file://` logs, clearing and blank lines are tracked per `(stream, pid)` via
+  incremental sequence overlays without modifying log files on disk.
+
+### Changed
+
+- **Auto-follow & click-to-select improvements in `LOG`.** Scrolling down to
+  the final line (outside `VISUAL` selection) re-arms `FOLLOW` automatically,
+  and left-clicking a log line moves the yank cursor directly to that line.
+
 ## [0.3.4] - 2026-12-01
 
 ### Added
