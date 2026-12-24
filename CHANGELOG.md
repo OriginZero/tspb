@@ -4,6 +4,23 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-24
+
+### Fixed
+
+- **Honor IDEA project SDK from `.idea/misc.xml`.** Scan
+  `ProjectRootManager/@project-jdk-name` from the module's or nearest enclosing
+  `.idea/misc.xml` (ignoring empty or non-`JavaSDK` entries) so services without
+  an explicit run-configuration `ALTERNATIVE_JRE_PATH` use the project's
+  configured SDK instead of whichever matching major version sorts first
+  alphabetically (e.g. an unregistered directory under `~/.jdks`).
+- **Clear JDK resolution priority & exact SDK name matching.** Resolve JDKs in
+  order: explicit user/config pick (`--jdk` / `preferred_jdk` / TUI `J`) >
+  IDEA run configuration `ALTERNATIVE_JRE_PATH` > `.idea/misc.xml` project SDK
+  > `pom.xml` `<java.version>` > `active_jdk`. Match SDK names by exact full
+  name or base name (before ` (`) before falling back to substring matching so
+  names like `"1.8"` never collide with `"liberica-1.8"`.
+
 ## [0.3.5] - 2026-12-10
 
 ### Added
