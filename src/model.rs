@@ -78,6 +78,8 @@ pub struct Project {
     pub main_class: Option<String>,
     /// Major Java version declared by this module or one of its parent poms.
     pub java_version: Option<u32>,
+    /// Project SDK name declared in the nearest enclosing `.idea/misc.xml`.
+    pub idea_jdk_name: Option<String>,
     pub launch_configs: Vec<LaunchConfig>,
     pub origin: Origin,
 }

@@ -331,14 +331,17 @@ impl App {
 
     fn pick_default_tools(&mut self) {
         if let Some(pref) = self.cfg.preferred_jdk.as_ref() {
-            if let Some(i) = self
-                .inv
-                .jdks
-                .iter()
-                .position(|j| j.name.to_lowercase().contains(&pref.to_lowercase()))
-            {
+            if let Some((i, _)) = find_jdk_by_name(&self.inv.jdks, pref) {
                 self.active_jdk = i;
             }
+        } else if let Some(i) = self
+            .inv
+            .projects
+            .iter()
+            .filter_map(|p| p.idea_jdk_name.as_deref())
+            .find_map(|name| find_jdk_by_name(&self.inv.jdks, name).map(|(i, _)| i))
+        {
+            self.active_jdk = i;
         } else {
             // Prefer a JDK matching the Java version declared by the scanned poms;
             // an IDE-bundled JBR 25 must not silently run a Java 17 project.
@@ -1986,6 +1989,34 @@ impl App {
         }
     }
 
+    pub(crate) fn resolve_jdk(&self, project: &Project, cfg: &LaunchConfig) -> Jdk {
+        // Priority: explicit user/config JDK selection > IDEA run config JRE >
+        // IDEA project SDK (.idea/misc.xml) > pom <java.version> match > active_jdk fallback.
+        if self.jdk_pinned {
+            return self.inv.jdks[self.active_jdk].clone();
+        }
+        if let Some(jre) = cfg.jre_name.as_deref()
+            && let Some((_, found)) = find_jdk_by_name(&self.inv.jdks, jre)
+        {
+            return found.clone();
+        }
+        if let Some(idea_sdk) = project.idea_jdk_name.as_deref()
+            && let Some((_, found)) = find_jdk_by_name(&self.inv.jdks, idea_sdk)
+        {
+            return found.clone();
+        }
+        self.inv
+            .jdks
+            .iter()
+            .find(|j| {
+                project
+                    .java_version
+                    .is_some_and(|w| jdk_major(&j.version) == Some(w))
+            })
+            .cloned()
+            .unwrap_or_else(|| self.inv.jdks[self.active_jdk].clone())
+    }
+
     pub fn launch_project(&mut self, pi: usize) -> Result<String> {
         if self.inv.jdks.is_empty() {
             anyhow::bail!("no JDK discovered - press r to rescan or set preferred_jdk in config");
@@ -1994,30 +2025,7 @@ impl App {
         let Some(cfg) = self.config_of(pi).cloned() else {
             anyhow::bail!("no launch configuration for {}", project.name);
         };
-        // Priority: explicit user/config JDK selection > IDEA run config JRE >
-        // pom <java.version> match > active_jdk fallback.
-        let jdk = if self.jdk_pinned {
-            self.inv.jdks[self.active_jdk].clone()
-        } else if let Some(jre) = cfg.jre_name.as_deref()
-            && let Some(found) = self
-                .inv
-                .jdks
-                .iter()
-                .find(|j| j.name.to_lowercase().contains(&jre.to_lowercase()))
-        {
-            found.clone()
-        } else {
-            self.inv
-                .jdks
-                .iter()
-                .find(|j| {
-                    project
-                        .java_version
-                        .is_some_and(|w| jdk_major(&j.version) == Some(w))
-                })
-                .cloned()
-                .unwrap_or_else(|| self.inv.jdks[self.active_jdk].clone())
-        };
+        let jdk = self.resolve_jdk(&project, &cfg);
         let maven = self.inv.mavens.get(self.active_maven).cloned();
         match self
             .runner
@@ -2514,6 +2522,29 @@ impl App {
             RowKind::Maven(i) => format!("MAVEN::{}", self.inv.mavens[i].home.display()),
         }
     }
+}
+
+/// Match a configured/IDEA JDK name against discovered JDKs.
+/// Exact match (full name or SDK base name before ` (`) wins over substring match
+/// so e.g. `"1.8"` never matches `"liberica-1.8 (1.8.0_513)"` by mistake.
+fn find_jdk_by_name<'a>(jdks: &'a [Jdk], wanted: &str) -> Option<(usize, &'a Jdk)> {
+    let w = wanted.trim();
+    if w.is_empty() {
+        return None;
+    }
+    if let Some(hit) = jdks.iter().enumerate().find(|(_, j)| {
+        j.name.eq_ignore_ascii_case(w)
+            || j.name
+                .split(" (")
+                .next()
+                .is_some_and(|base| base.eq_ignore_ascii_case(w))
+    }) {
+        return Some(hit);
+    }
+    let w_lower = w.to_lowercase();
+    jdks.iter()
+        .enumerate()
+        .find(|(_, j)| j.name.to_lowercase().contains(&w_lower))
 }
 
 fn jdk_major(version: &str) -> Option<u32> {

@@ -321,6 +321,7 @@ pub fn scan(cfg: &Config, idea_roots: &[PathBuf], rep: &Reporter) -> Vec<Project
         // In a multi-module Maven project all IDEA run configurations live in the
         // repository root's .idea/, not in each module directory.
         let root_configs = root_run_configs(&root);
+        let root_jdk_name = root_idea_jdk_name(&root);
         let walker = WalkDir::new(&root)
             .max_depth(cfg.max_depth)
             .follow_links(false)
@@ -375,6 +376,7 @@ pub fn scan(cfg: &Config, idea_roots: &[PathBuf], rep: &Reporter) -> Vec<Project
             // api/biz libraries and aggregators merely depend on Spring Boot.
             let launchable = main_class.is_some() && !is_pom_packaging;
             let java_version = java_version_of(&dir);
+            let idea_jdk_name = read_idea_jdk_name(&dir).or_else(|| root_jdk_name.clone());
             let mut launch_configs: Vec<LaunchConfig> = read_run_configurations(&dir)
                 .into_iter()
                 .filter(|c| {
@@ -417,6 +419,7 @@ pub fn scan(cfg: &Config, idea_roots: &[PathBuf], rep: &Reporter) -> Vec<Project
                     has_wrapper,
                     main_class,
                     java_version,
+                    idea_jdk_name,
                     launch_configs,
                     origin,
                 },
@@ -743,6 +746,57 @@ fn config_matches_local_dir(
         // Standalone module without a detected main class still keeps its local configs.
         (_, None) | (None, _) => true,
     }
+}
+
+/// Read the project SDK name from `.idea/misc.xml` (`ProjectRootManager/@project-jdk-name`)
+/// in `dir` itself.
+pub(crate) fn read_idea_jdk_name(dir: &Path) -> Option<String> {
+    parse_idea_misc_jdk(&dir.join(".idea").join("misc.xml"))
+}
+
+/// Find `project-jdk-name` in the nearest enclosing `.idea/misc.xml`.
+fn root_idea_jdk_name(root: &Path) -> Option<String> {
+    let mut cur = Some(root);
+    for _ in 0..=4 {
+        let Some(dir) = cur else { break };
+        if dir.join(".idea").is_dir() {
+            return read_idea_jdk_name(dir);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+pub(crate) fn parse_idea_misc_jdk(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut reader = Reader::from_str(&raw);
+    reader.config_mut().trim_text(true);
+    while let Ok(ev) = reader.read_event() {
+        let e = match ev {
+            Event::Start(x) | Event::Empty(x) => x,
+            Event::Eof => break,
+            _ => continue,
+        };
+        if e.name().as_ref() != "component" {
+            continue;
+        }
+        if attr(&e, "name").as_deref() != Some("ProjectRootManager") {
+            continue;
+        }
+        if let Some(sdk_type) = attr(&e, "project-jdk-type")
+            && !sdk_type.is_empty()
+            && !sdk_type.eq_ignore_ascii_case("JavaSDK")
+        {
+            return None;
+        }
+        if let Some(name) = attr(&e, "project-jdk-name") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Collect IDEA run configurations from the nearest enclosing `.idea` directory.

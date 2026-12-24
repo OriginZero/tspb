@@ -62,6 +62,7 @@ fn fake_inventory() -> Inventory {
                 has_wrapper: true,
                 main_class: Some("com.example.DemoApplication".into()),
                 java_version: Some(17),
+                idea_jdk_name: None,
                 launch_configs: vec![
                     launch_config("DemoApplication", "IDEA run configuration"),
                     launch_config("spring-boot:run", "auto"),
@@ -75,6 +76,7 @@ fn fake_inventory() -> Inventory {
                 has_wrapper: false,
                 main_class: None,
                 java_version: None,
+                idea_jdk_name: None,
                 launch_configs: vec![launch_config("bootRun", "auto")],
                 origin: Origin::Idea,
             },
@@ -514,6 +516,7 @@ fn runner_streams_logs_and_kills_the_process_tree() {
         has_wrapper: false,
         main_class: None,
         java_version: None,
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("spring-boot:run", "auto")],
         origin: Origin::Project,
     };
@@ -916,6 +919,7 @@ fn fake_log_runner() -> (Runner, String, PathBuf) {
         has_wrapper: false,
         main_class: None,
         java_version: None,
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("spring-boot:run", "auto")],
         origin: Origin::Project,
     };
@@ -1088,6 +1092,7 @@ fn fake_service_script(
         has_wrapper: false,
         main_class: None,
         java_version: None,
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("auto", "auto")],
         origin: Origin::Project,
     };
@@ -1262,6 +1267,7 @@ fn exit_status_is_logged_exactly_once() {
         has_wrapper: false,
         main_class: None,
         java_version: None,
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("auto", "auto")],
         origin: Origin::Project,
     };
@@ -1776,6 +1782,7 @@ fn unmanaged_running_app_discovers_log_file_and_streams_it() {
         has_wrapper: false,
         main_class: Some("com.example.DemoAppApplication".into()),
         java_version: Some(17),
+        idea_jdk_name: None,
         launch_configs: vec![],
         origin: Origin::Project,
     };
@@ -2053,6 +2060,7 @@ fn find_log_file_does_not_cross_contaminate_shared_logs_dir() {
         has_wrapper: false,
         main_class: Some("org.jeecg.JeecgSystemCloudApplication".into()),
         java_version: Some(17),
+        idea_jdk_name: None,
         launch_configs: vec![],
         origin: Origin::Project,
     }];
@@ -2180,6 +2188,7 @@ fn tui_jdk_picker_overrides_pom_java_version_and_reports_actual_jdk() {
         has_wrapper: false,
         main_class: Some("com.example.DemoApplication".into()),
         java_version: Some(17),
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("DemoApplication", "IDEA run configuration")],
         origin: Origin::Project,
     }];
@@ -2262,6 +2271,7 @@ fn gradle_project_uses_gradlew_and_not_mvnw() {
         has_wrapper: true,
         main_class: Some("com.example.App".into()),
         java_version: Some(17),
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("bootRun", "auto")],
         origin: Origin::Project,
     };
@@ -2427,6 +2437,7 @@ fn switching_to_running_service_without_log_clears_previous_stream() {
             has_wrapper: false,
             main_class: Some("com.example.AppA".into()),
             java_version: Some(17),
+            idea_jdk_name: None,
             launch_configs: vec![],
             origin: Origin::Project,
         },
@@ -2437,6 +2448,7 @@ fn switching_to_running_service_without_log_clears_previous_stream() {
             has_wrapper: false,
             main_class: Some("com.example.AppB".into()),
             java_version: Some(17),
+            idea_jdk_name: None,
             launch_configs: vec![],
             origin: Origin::Project,
         },
@@ -2548,6 +2560,7 @@ fn shared_file_log_and_immediate_move_sync_are_reported() {
             has_wrapper: false,
             main_class: Some("org.jeecg.ProcessApp".into()),
             java_version: Some(17),
+            idea_jdk_name: None,
             launch_configs: vec![],
             origin: Origin::Project,
         },
@@ -2558,6 +2571,7 @@ fn shared_file_log_and_immediate_move_sync_are_reported() {
             has_wrapper: false,
             main_class: Some("org.jeecg.SystemApp".into()),
             java_version: Some(17),
+            idea_jdk_name: None,
             launch_configs: vec![],
             origin: Origin::Project,
         },
@@ -2898,6 +2912,7 @@ fn runner_two_stage_reactor_launch_runs_build_then_app() {
         has_wrapper: false,
         main_class: Some("com.example.SystemApp".into()),
         java_version: Some(17),
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("spring-boot:run", "auto")],
         origin: Origin::Project,
     };
@@ -3005,6 +3020,7 @@ fn runner_two_stage_stops_on_prebuild_failure() {
         has_wrapper: false,
         main_class: Some("com.example.SystemApp".into()),
         java_version: Some(17),
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("spring-boot:run", "auto")],
         origin: Origin::Project,
     };
@@ -3087,6 +3103,7 @@ fn runner_skips_prebuild_when_disabled_in_config() {
         has_wrapper: false,
         main_class: Some("com.example.DirectApp".into()),
         java_version: Some(17),
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("spring-boot:run", "auto")],
         origin: Origin::Project,
     };
@@ -3150,6 +3167,7 @@ fn idea_style_log_enter_blank_lines_and_right_click_clear_file_log() {
         has_wrapper: false,
         main_class: Some("com.example.AppA".into()),
         java_version: Some(17),
+        idea_jdk_name: None,
         launch_configs: vec![launch_config("auto", "auto")],
         origin: Origin::Project,
     }];
@@ -3311,6 +3329,7 @@ fn idea_style_shared_file_log_clear_and_blank_lines_are_per_pid() {
             has_wrapper: false,
             main_class: Some("org.jeecg.ProcessApp".into()),
             java_version: Some(17),
+            idea_jdk_name: None,
             launch_configs: vec![],
             origin: Origin::Project,
         },
@@ -3321,6 +3340,7 @@ fn idea_style_shared_file_log_clear_and_blank_lines_are_per_pid() {
             has_wrapper: false,
             main_class: Some("org.jeecg.SystemApp".into()),
             java_version: Some(17),
+            idea_jdk_name: None,
             launch_configs: vec![],
             origin: Origin::Project,
         },
@@ -3420,4 +3440,168 @@ fn managed_log_enter_blank_lines_scroll_to_end_follow_and_clear() {
 
     let _ = app.runner.stop(&id);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn parse_idea_misc_jdk_reads_project_root_manager() {
+    let tmp = std::env::temp_dir().join(format!("tspb_misc_jdk_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let idea = tmp.join(".idea");
+    std::fs::create_dir_all(&idea).unwrap();
+
+    let misc = idea.join("misc.xml");
+    std::fs::write(
+        &misc,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="ProjectRootManager" version="2" languageLevel="JDK_17" project-jdk-name="liberica-17" project-jdk-type="JavaSDK" />
+</project>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::scan::project::read_idea_jdk_name(&tmp).as_deref(),
+        Some("liberica-17")
+    );
+
+    // Non-JavaSDK or empty name must be ignored.
+    std::fs::write(
+        &misc,
+        r#"<project version="4"><component name="ProjectRootManager" project-jdk-name="Python 3.12" project-jdk-type="Python SDK" /></project>"#,
+    )
+    .unwrap();
+    assert_eq!(crate::scan::project::read_idea_jdk_name(&tmp), None);
+
+    std::fs::write(
+        &misc,
+        r#"<project version="4"><component name="ProjectRootManager" project-jdk-name="" project-jdk-type="JavaSDK" /></project>"#,
+    )
+    .unwrap();
+    assert_eq!(crate::scan::project::read_idea_jdk_name(&tmp), None);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn resolve_jdk_priority_user_then_run_cfg_then_idea_misc_then_pom() {
+    let jdks = vec![
+        Jdk {
+            name: "azul-17.0.20.1".into(),
+            home: PathBuf::from("/jdks/azul-17"),
+            version: "17.0.20.1".into(),
+            java: PathBuf::from("/jdks/azul-17/bin/java"),
+            origin: Origin::Idea,
+        },
+        Jdk {
+            name: "graalvm-17 (17.0.12)".into(),
+            home: PathBuf::from("/jdks/graalvm-17"),
+            version: "17.0.12".into(),
+            java: PathBuf::from("/jdks/graalvm-17/bin/java"),
+            origin: Origin::Idea,
+        },
+        Jdk {
+            name: "liberica-1.8 (1.8.0_513)".into(),
+            home: PathBuf::from("/jdks/liberica-1.8"),
+            version: "1.8.0_513".into(),
+            java: PathBuf::from("/jdks/liberica-1.8/bin/java"),
+            origin: Origin::Idea,
+        },
+        Jdk {
+            name: "1.8 (1.8.0_482)".into(),
+            home: PathBuf::from("/jdks/azul-1.8"),
+            version: "1.8.0_482".into(),
+            java: PathBuf::from("/jdks/azul-1.8/bin/java"),
+            origin: Origin::Idea,
+        },
+        Jdk {
+            name: "liberica-17 (17.0.21)".into(),
+            home: PathBuf::from("/jdks/liberica-17"),
+            version: "17.0.21.0.3".into(),
+            java: PathBuf::from("/jdks/liberica-17/bin/java"),
+            origin: Origin::Idea,
+        },
+        Jdk {
+            name: "liberica-21 (21.0.13)".into(),
+            home: PathBuf::from("/jdks/liberica-21"),
+            version: "21.0.13.0.3".into(),
+            java: PathBuf::from("/jdks/liberica-21/bin/java"),
+            origin: Origin::Idea,
+        },
+    ];
+
+    let mut cfg_plain = launch_config("JeecgFileCloudApplication", "IDEA run configuration");
+    cfg_plain.jre_name = None;
+    let mut cfg_alt = launch_config("JeecgSystemCloudApplication", "IDEA run configuration");
+    cfg_alt.jre_name = Some("graalvm-17".into());
+
+    let project_with_idea = Project {
+        name: "synergy-file-cloud-start".into(),
+        path: PathBuf::from("/repo/synergy-file-cloud-start"),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("org.jeecg.JeecgFileCloudApplication".into()),
+        java_version: Some(17),
+        idea_jdk_name: Some("liberica-17".into()),
+        launch_configs: vec![cfg_plain.clone()],
+        origin: Origin::Project,
+    };
+    let project_no_idea = Project {
+        idea_jdk_name: None,
+        ..project_with_idea.clone()
+    };
+
+    // 1. Without user pin, pick_default_tools selects .idea/misc.xml JDK (not alphabetically first azul-17).
+    let inv = Inventory {
+        jdks: jdks.clone(),
+        mavens: vec![],
+        projects: vec![project_with_idea.clone()],
+        running: vec![],
+    };
+    let mut app = App::with_inventory(Config::default(), inv.clone());
+    assert_eq!(app.inv.jdks[app.active_jdk].name, "liberica-17 (17.0.21)");
+    // No run-config JRE -> uses .idea/misc.xml JDK over alphabetically first azul-17.
+    assert_eq!(
+        app.resolve_jdk(&project_with_idea, &cfg_plain).name,
+        "liberica-17 (17.0.21)"
+    );
+    // Run-config ALTERNATIVE_JRE_PATH overrides .idea/misc.xml JDK.
+    assert_eq!(
+        app.resolve_jdk(&project_with_idea, &cfg_alt).name,
+        "graalvm-17 (17.0.12)"
+    );
+    // Exact SDK base-name match beats substring match even when liberica-1.8 comes first.
+    let mut cfg_18 = launch_config("LegacyApp", "IDEA run configuration");
+    cfg_18.jre_name = Some("1.8".into());
+    assert_eq!(
+        app.resolve_jdk(&project_with_idea, &cfg_18).name,
+        "1.8 (1.8.0_482)"
+    );
+    // Without .idea/misc.xml and without run-config JRE, falls back to pom java_version match.
+    assert_eq!(
+        app.resolve_jdk(&project_no_idea, &cfg_plain).name,
+        "azul-17.0.20.1"
+    );
+
+    // 2. Explicit user config (preferred_jdk) overrides BOTH run-config JRE and .idea/misc.xml.
+    let user_cfg = Config {
+        preferred_jdk: Some("liberica-21".into()),
+        ..Config::default()
+    };
+    let app_pinned = App::with_inventory(user_cfg, inv.clone());
+    assert!(app_pinned.jdk_pinned);
+    assert_eq!(
+        app_pinned.resolve_jdk(&project_with_idea, &cfg_plain).name,
+        "liberica-21 (21.0.13)"
+    );
+    assert_eq!(
+        app_pinned.resolve_jdk(&project_with_idea, &cfg_alt).name,
+        "liberica-21 (21.0.13)"
+    );
+
+    // 3. Manual TUI pick sets jdk_pinned and overrides IDEA config as well.
+    app.active_jdk = 5;
+    app.jdk_pinned = true;
+    assert_eq!(
+        app.resolve_jdk(&project_with_idea, &cfg_alt).name,
+        "liberica-21 (21.0.13)"
+    );
 }
