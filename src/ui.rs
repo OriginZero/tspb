@@ -1,5 +1,5 @@
-use crate::app::{App, Focus, Layer, LogMenuItem, Mode, StatusFilter};
-use crate::model::{Origin, RowKind, RunState, View};
+use crate::app::{ActiveLogSnapshot, App, Focus, Layer, LogMenuItem, Mode, StatusFilter};
+use crate::model::{LogLevelFilter, Origin, RowKind, RunState, View};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{
@@ -76,19 +76,37 @@ pub fn render(f: &mut Frame<'_>, app: &mut App) {
         Mode::JdkPicker => render_picker(f, full, app, "SELECT JDK"),
         Mode::MavenPicker => render_picker(f, full, app, "SELECT MAVEN"),
         Mode::ConfigPicker => render_picker(f, full, app, "SELECT LAUNCH CONFIG"),
+        Mode::Override => render_override(f, full, app),
         Mode::ConfirmStop => {
-            let (title, body) = match app.confirm_pid.and_then(|pid| app.runner.find_by_pid(pid)) {
-                Some(m) => (
-                    format!("Stop {}?", m.label),
+            let (title, body) = if !app.confirm_batch_pids.is_empty() {
+                (
                     format!(
-                        "pid {} · started {} (managed by tspb).",
-                        m.pid, m.started_at
+                        "Stop {} marked running service(s)?",
+                        app.confirm_batch_pids.len()
                     ),
-                ),
-                None => (
-                    "Stop external process?".to_string(),
-                    "This process was started outside tspb (e.g. by IDEA).".to_string(),
-                ),
+                    format!(
+                        "pids: {}",
+                        app.confirm_batch_pids
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+            } else {
+                match app.confirm_pid.and_then(|pid| app.runner.find_by_pid(pid)) {
+                    Some(m) => (
+                        format!("Stop {}?", m.label),
+                        format!(
+                            "pid {} · started {} (managed by tspb).",
+                            m.pid, m.started_at
+                        ),
+                    ),
+                    None => (
+                        "Stop external process?".to_string(),
+                        "This process was started outside tspb (e.g. by IDEA).".to_string(),
+                    ),
+                }
             };
             render_confirm(f, full, &title, &body);
         }
@@ -98,6 +116,25 @@ pub fn render(f: &mut Frame<'_>, app: &mut App) {
             "Stop all managed apps and quit?",
             "Enter = stop everything   Esc = cancel (q detaches without stopping)",
         ),
+        Mode::ConfirmKillPort => {
+            let (title, body) = match &app.port_conflict {
+                Some(c) => (
+                    format!(
+                        "Port :{} is occupied by {} (pid {})",
+                        c.port, c.blocker_name, c.blocker_pid
+                    ),
+                    format!(
+                        "Enter = kill pid {} and relaunch {}   Esc = cancel",
+                        c.blocker_pid, c.project_name
+                    ),
+                ),
+                None => (
+                    "Resolve port conflict?".to_string(),
+                    "Enter = stop blocker and retry   Esc = cancel".to_string(),
+                ),
+            };
+            render_confirm(f, full, &title, &body);
+        }
         Mode::LogMenu => render_log_menu(f, full, app),
         _ => {}
     }
@@ -166,11 +203,36 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(Color::Black).bg(Color::Magenta).bold(),
         ));
     }
+    if app.eco_mode {
+        spans.push(Span::styled(
+            " ECO ",
+            Style::default().fg(Color::Black).bg(Color::Green).bold(),
+        ));
+    }
+    if app.is_rescanning() {
+        spans.push(Span::styled(
+            " SCAN… ",
+            Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+        ));
+    }
     spans.extend([
         Span::styled(format!(" @{root} "), Style::default().fg(Color::Cyan)),
         prefix_span,
         tools,
     ]);
+    let ram_mb = app.total_running_memory_mb();
+    if ram_mb > 0 {
+        spans.push(Span::styled(
+            format!(" RAM {ram_mb} MB "),
+            Style::default().fg(Color::Green),
+        ));
+    }
+    if !app.marked_projects.is_empty() {
+        spans.push(Span::styled(
+            format!(" [✓ {}] ", app.marked_projects.len()),
+            Style::default().fg(PICKED).bold(),
+        ));
+    }
     if let Some(sf) = app.status_filter {
         spans.push(Span::styled(
             format!(" [{}] ", sf.label()),
@@ -195,7 +257,8 @@ fn render_body(f: &mut Frame<'_>, body: Rect, app: &mut App) {
             }
             Focus::Log => {
                 app.hitboxes.log = area;
-                render_log(f, area, app);
+                let snap = app.active_log_snapshot();
+                render_log(f, area, app, snap.as_ref());
             }
         }
         return;
@@ -230,13 +293,16 @@ fn render_body(f: &mut Frame<'_>, body: Rect, app: &mut App) {
     };
     app.log_view_height = app.hitboxes.log.height.saturating_sub(2) as usize;
 
+    // Single-pass log snapshot shared by DETAIL and LOG in this frame.
+    let snap = app.active_log_snapshot();
+
     if show_sidebar {
         render_sidebar(f, sidebar_area, app);
     }
     render_list(f, parts[0], app);
-    render_detail(f, parts[1], app);
+    render_detail(f, parts[1], app, snap.as_ref());
     if app.show_log {
-        render_log(f, parts[2], app);
+        render_log(f, parts[2], app, snap.as_ref());
     }
 }
 
@@ -272,6 +338,25 @@ fn render_sidebar(f: &mut Frame<'_>, area: Rect, app: &App) {
         format!("  {}", truncate(&app.maven_label(), 22)),
         Style::default().fg(Color::Blue),
     )));
+    lines.push(Line::from(Span::styled(
+        if app.eco_mode {
+            "  ECO: ON (-Xmx256m)".to_string()
+        } else {
+            "  ECO: off (press E)".to_string()
+        },
+        if app.eco_mode {
+            Style::default().fg(Color::Green).bold()
+        } else {
+            Style::default().fg(DIM)
+        },
+    )));
+    let ram_mb = app.total_running_memory_mb();
+    if ram_mb > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  JVM RAM: {ram_mb} MB"),
+            Style::default().fg(Color::Cyan),
+        )));
+    }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "STATUS",
@@ -322,11 +407,18 @@ fn render_list(f: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(i) => {
                 let r = &app.rows[i];
                 let c = state_color(r.state);
-                let label_w = 30usize.min(width);
-                let rest_w = width.saturating_sub(label_w + 24);
-                items.push(ListItem::new(Line::from(vec![
+                let marked = app.is_row_marked(r);
+                let mark_w = if marked { 2 } else { 0 };
+                let label_w = 30usize.saturating_sub(mark_w).min(width);
+                let rest_w = width.saturating_sub(label_w + mark_w + 24);
+                let mut spans = vec![
                     Span::styled(format!("{} ", r.state.glyph()), Style::default().fg(c)),
                     Span::styled(format!("{:<8}", r.state.marker()), Style::default().fg(c)),
+                ];
+                if marked {
+                    spans.push(Span::styled("✓ ", Style::default().fg(PICKED).bold()));
+                }
+                spans.extend([
                     Span::styled(
                         format!("{:<width$}", truncate(&r.label, label_w), width = label_w),
                         Style::default(),
@@ -336,13 +428,19 @@ fn render_list(f: &mut Frame<'_>, area: Rect, app: &mut App) {
                         Style::default().fg(origin_color(r.origin)),
                     ),
                     Span::styled(truncate(&r.detail, rest_w), Style::default().fg(DIM)),
-                ])));
+                ]);
+                items.push(ListItem::new(Line::from(spans)));
             }
         }
     }
     let focus = is_active(app, Focus::List);
+    let mark_note = if app.marked_projects.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} marked", app.marked_projects.len())
+    };
     let title = format!(
-        " ITEMS ({}){}{} ",
+        " ITEMS ({}{mark_note}){}{} ",
         app.rows.len(),
         if app.filter.is_empty() {
             String::new()
@@ -372,7 +470,7 @@ fn render_list(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     app.list_scroll_offset = state.offset();
 }
 
-fn render_detail(f: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_detail(f: &mut Frame<'_>, area: Rect, app: &App, snap: Option<&ActiveLogSnapshot>) {
     let selected = app.current_row();
     let (label, state, origin, detail) = selected
         .map(|r| (r.label.as_str(), r.state, r.origin, r.detail.as_str()))
@@ -393,41 +491,27 @@ fn render_detail(f: &mut Frame<'_>, area: Rect, app: &App) {
             _ => None,
         })
         .unwrap_or_else(|| "-".into());
+    let override_note = selected
+        .and_then(|r| match r.kind {
+            RowKind::App {
+                project: Some(pi), ..
+            } => app.overrides.get(&app.inv.projects[pi].path),
+            _ => None,
+        })
+        .filter(|ov| !ov.is_empty())
+        .map(|ov| format!("  OVR [{}]", ov.summary()))
+        .unwrap_or_default();
 
-    // Same source the LOG pane renders from, so DETAIL can never disagree with
-    // the stream below it (two configs of one module are told apart by pid).
-    let live = app.current_log_id().map(|id| {
-        if id.starts_with("file://") {
-            let pid = app
-                .current_row()
-                .and_then(|r| match r.kind {
-                    RowKind::App { pid: Some(p), .. } => Some(p),
-                    _ => None,
-                })
-                .or(app.selected_log_pid)
-                .unwrap_or(0);
-            let shared_counts = app.shared_log_counts(&id);
-            let len = shared_counts
-                .map(|(matched, _)| matched)
-                .unwrap_or_else(|| app.log_len_of(&id));
-            (pid, len, Some(id), shared_counts)
-        } else {
-            (
-                app.runner.managed.get(&id).map(|m| m.pid).unwrap_or(0),
-                app.log_len_of(&id),
-                None,
-                None,
-            )
-        }
-    });
-    let log_line = match live {
-        Some((pid, lines, maybe_file, shared_counts)) => {
-            let file_desc = if let Some(fid) = maybe_file {
-                let fname = std::path::Path::new(&fid["file://".len()..])
+    let log_line = match snap {
+        Some(s) => {
+            let pid = s.pid.unwrap_or(0);
+            let lines = s.lines.len();
+            let file_desc = if let Some(path_str) = s.id.strip_prefix("file://") {
+                let fname = std::path::Path::new(path_str)
                     .file_name()
                     .map(|f| f.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".to_string());
-                if let Some((matched, total_raw)) = shared_counts {
+                if let Some((matched, total_raw)) = s.shared_counts {
                     format!("(shared: {fname}, {matched}/{total_raw})  ")
                 } else {
                     format!("(file: {fname})  ")
@@ -440,10 +524,15 @@ fn render_detail(f: &mut Frame<'_>, area: Rect, app: &App) {
             } else {
                 String::new()
             };
+            let lvl_desc = if app.log_level_filter != LogLevelFilter::All {
+                format!("[{}]  ", app.log_level_filter.label())
+            } else {
+                String::new()
+            };
             Line::from(vec![
                 Span::styled(" LIVE LOG  ", Style::default().fg(DIM)),
                 Span::styled(
-                    format!("{pid_desc}{file_desc}{lines} lines  "),
+                    format!("{pid_desc}{file_desc}{lvl_desc}{lines} lines  "),
                     Style::default().fg(Color::Cyan),
                 ),
                 Span::styled(
@@ -474,6 +563,7 @@ fn render_detail(f: &mut Frame<'_>, area: Rect, app: &App) {
                 format!("  [{}]", origin.label()),
                 Style::default().fg(origin_color(origin)),
             ),
+            Span::styled(override_note, Style::default().fg(PICKED)),
         ]),
         Line::from(vec![
             Span::styled(" PATH/MAIN ", Style::default().fg(DIM)),
@@ -507,6 +597,10 @@ fn render_detail(f: &mut Frame<'_>, area: Rect, app: &App) {
                 format!("CFG {}", app.current_config_label()),
                 Style::default().fg(Color::Magenta),
             ),
+            Span::styled(
+                if app.eco_mode { "  [ECO]" } else { "" },
+                Style::default().fg(Color::Green).bold(),
+            ),
         ]),
         log_line,
     ];
@@ -532,6 +626,83 @@ pub(crate) fn log_spans(text: &str) -> Vec<Span<'static>> {
         }
     }
     vec![Span::styled(text.to_owned(), keyword_style(text))]
+}
+
+pub(crate) fn log_spans_highlighted(text: &str, needle: &str) -> Vec<Span<'static>> {
+    let base = log_spans(text);
+    if needle.is_empty() {
+        return base;
+    }
+    base.into_iter()
+        .flat_map(|s| highlight_span(s, needle))
+        .collect()
+}
+
+fn highlight_span(span: Span<'static>, needle: &str) -> Vec<Span<'static>> {
+    let hay = span.content.as_ref();
+    let ranges = find_case_insensitive_ranges(hay, needle);
+    if ranges.is_empty() {
+        return vec![span];
+    }
+    let hi_style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    let mut out = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for (start, end) in ranges {
+        if start > cursor {
+            out.push(Span::styled(hay[cursor..start].to_owned(), span.style));
+        }
+        out.push(Span::styled(hay[start..end].to_owned(), hi_style));
+        cursor = end;
+    }
+    if cursor < hay.len() {
+        out.push(Span::styled(hay[cursor..].to_owned(), span.style));
+    }
+    out
+}
+
+fn find_case_insensitive_ranges(hay: &str, needle: &str) -> Vec<(usize, usize)> {
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let hay_indexed: Vec<(usize, usize, Vec<char>)> = hay
+        .char_indices()
+        .map(|(byte_idx, ch)| {
+            (
+                byte_idx,
+                byte_idx + ch.len_utf8(),
+                ch.to_lowercase().collect(),
+            )
+        })
+        .collect();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < hay_indexed.len() {
+        let mut matched = 0usize;
+        let mut j = i;
+        let mut ok = true;
+        while j < hay_indexed.len() && matched < needle_chars.len() {
+            let lc = &hay_indexed[j].2;
+            if matched + lc.len() > needle_chars.len()
+                || lc.as_slice() != &needle_chars[matched..matched + lc.len()]
+            {
+                ok = false;
+                break;
+            }
+            matched += lc.len();
+            j += 1;
+        }
+        if ok && matched == needle_chars.len() && j > i {
+            ranges.push((hay_indexed[i].0, hay_indexed[j - 1].1));
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    ranges
 }
 
 fn keyword_style(text: &str) -> Style {
@@ -582,38 +753,35 @@ pub(crate) fn visual_rows(raw_line: &str, content_width: usize) -> usize {
     rows.max(1)
 }
 
-fn render_log(f: &mut Frame<'_>, area: Rect, app: &mut App) {
+fn render_log(f: &mut Frame<'_>, area: Rect, app: &mut App, snap: Option<&ActiveLogSnapshot>) {
     app.log_line_rows.clear();
     let active = is_active(app, Focus::Log);
     let height = area.height.saturating_sub(2) as usize;
-    let id = app.current_log_id();
     let mut lines: Vec<Line> = Vec::new();
     let mut title = String::from(" LOG ");
     let mut total = 0usize;
 
-    if let Some(id) = &id {
-        let raw = app.logs_for(id);
+    let search_query = app.log_search.trim().to_string();
+
+    if let Some(s) = snap {
+        let id = &s.id;
+        let raw = &s.lines;
         total = raw.len();
-        let shared_counts = app.shared_log_counts(id);
+        let shared_counts = s.shared_counts;
         if let Some(path_str) = id.strip_prefix("file://") {
             let filename = std::path::Path::new(path_str)
                 .file_name()
                 .map(|f| f.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "file".to_string());
-            let pid_val = app
-                .current_row()
-                .and_then(|r| match r.kind {
-                    RowKind::App { pid: Some(p), .. } => Some(p),
-                    _ => None,
-                })
-                .or(app.selected_log_pid);
+            let pid_val = s.pid;
             let pid_str = pid_val.map(|p| format!("pid {p} ")).unwrap_or_default();
             let shared_note = match shared_counts {
                 Some((matched, total_raw)) => format!(" · shared {matched}/{total_raw}"),
                 None => String::new(),
             };
-            title = format!(" LOG  {pid_str}[{filename}{shared_note}] ");
+            title = format!(" LOG  {pid_str}[{filename}{shared_note}]");
             if raw.is_empty()
+                && app.log_level_filter == LogLevelFilter::All
                 && let Some((_, total_raw)) = shared_counts
                 && total_raw > 0
             {
@@ -630,70 +798,71 @@ fn render_log(f: &mut Frame<'_>, area: Rect, app: &mut App) {
                 )));
             }
         } else {
-            title = format!(
-                " LOG  pid {} ",
-                app.runner.managed.get(id).map(|m| m.pid).unwrap_or(0)
-            );
+            title = format!(" LOG  pid {}", s.pid.unwrap_or(0));
         }
+        if app.log_level_filter != LogLevelFilter::All {
+            title.push_str(&format!(" [{}]", app.log_level_filter.label()));
+        }
+        if app.mode == Mode::LogSearch {
+            title.push_str(&format!(" /{} [typing]", app.log_search));
+        } else if !search_query.is_empty() {
+            title.push_str(&format!(" /{search_query}"));
+        }
+        title.push(' ');
+
         let content_width = area.width.saturating_sub(2).max(1) as usize;
         let (start, end) = if app.log_follow {
             let mut budget = height.max(1);
-            let mut s = total;
+            let mut s_idx = total;
             for (i, line) in raw.iter().enumerate().rev() {
                 let vrows = visual_rows(line, content_width);
                 if budget >= vrows {
                     budget -= vrows;
-                    s = i;
+                    s_idx = i;
                 } else {
-                    if s == total {
-                        s = i;
+                    if s_idx == total {
+                        s_idx = i;
                     }
                     break;
                 }
             }
-            (s, total)
+            (s_idx, total)
         } else {
-            let mut s = app.log_scroll.min(total.saturating_sub(1));
+            let mut s_idx = app.log_scroll.min(total.saturating_sub(1));
             let cursor = app.log_cursor.min(total.saturating_sub(1));
-            if cursor >= s && height > 0 {
-                // If earlier wrapped lines push the cursor past the viewport height,
-                // advance `s` just enough so the active cursor line stays visible.
-                let mut span_rows: usize = raw[s..=cursor]
+            if cursor >= s_idx && height > 0 {
+                let mut span_rows: usize = raw[s_idx..=cursor]
                     .iter()
                     .map(|l| visual_rows(l, content_width))
                     .sum();
-                while span_rows > height && s < cursor {
-                    span_rows = span_rows.saturating_sub(visual_rows(&raw[s], content_width));
-                    s += 1;
+                while span_rows > height && s_idx < cursor {
+                    span_rows = span_rows.saturating_sub(visual_rows(&raw[s_idx], content_width));
+                    s_idx += 1;
                 }
             }
             let mut used = 0usize;
-            let mut e = s;
-            for line in raw.iter().skip(s) {
+            let mut e_idx = s_idx;
+            for line in raw.iter().skip(s_idx) {
                 let vrows = visual_rows(line, content_width);
-                if e > s && used + vrows > height {
+                if e_idx > s_idx && used + vrows > height {
                     break;
                 }
                 used += vrows;
-                e += 1;
+                e_idx += 1;
                 if used >= height {
                     break;
                 }
             }
-            (s, e)
+            (s_idx, e_idx)
         };
         let selection = app.log_selection();
         for (offset, text) in raw[start..end].iter().enumerate() {
             let abs = start + offset;
-            // `ansi-to-tui` turns the app's own SGR codes into ratatui styles, so
-            // Spring's INFO/WARN/ERROR colours survive. Lines without codes fall
-            // back to the pane's keyword colouring.
-            let mut spans = log_spans(text);
+            let mut spans = log_spans_highlighted(text, &search_query);
             let mut overlay = Style::default();
             if active && selection.is_some_and(|(a, b)| abs >= a && abs <= b) {
                 overlay = overlay.bg(Color::DarkGray).bold();
             }
-            // The yank cursor is reversed so it is obvious which line `y` copies.
             if active && abs == app.log_cursor {
                 overlay = overlay.add_modifier(Modifier::REVERSED);
             }
@@ -760,7 +929,7 @@ fn render_log(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     };
     let hint = if active {
         format!(
-            " {mode} {pos}/{total} · j/k line · Enter blank · C/R-click clear · v/y/Y copy · G tail · Esc "
+            " {mode} {pos}/{total} · / search(n/N) · L level · [/] err · S save · C clear · v/y/Y copy · G tail "
         )
     } else {
         format!(" {mode} {pos}/{total} · pick LOG (j) then Enter / R-click ")
@@ -799,15 +968,17 @@ fn render_log(f: &mut Frame<'_>, area: Rect, app: &mut App) {
 fn render_footer(f: &mut Frame<'_>, area: Rect, app: &App) {
     let hint = match app.layer {
         Layer::Panes => {
-            " PANES: h/j/k/l pick window · Enter enter · ? help · r rescan · q detach · Esc clear "
+            " PANES: h/j/k/l pick · Enter enter · E eco · ? help · r rescan · q detach · Esc clear "
         }
         Layer::Content => match app.focus {
             Focus::List => {
-                " ITEMS: j/k move · h/l view · Enter act · / filter · s stop · R restart · z full · Esc "
+                " ITEMS: j/k move · Space mark · Enter act · o override · E eco · O open · s/R/B · / filter "
             }
-            Focus::Sidebar => " WORKSPACES: j/k switch view · Enter act · z full · Esc panes ",
+            Focus::Sidebar => {
+                " WORKSPACES: j/k switch view · E eco · Enter act · z full · Esc panes "
+            }
             Focus::Log => {
-                " LOG: j/k line · Enter blank · C/R-click clear · v/y/Y copy · G tail · z full · Esc "
+                " LOG: j/k line · / search(n/N) · L level · [/] err · S save · C clear · v/y/Y copy · G tail "
             }
         },
     };
@@ -815,12 +986,13 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &App) {
     let msg_style = if app.message.starts_with("launch failed")
         || app.message.starts_with("stop failed")
         || app.message.starts_with("rescan failed")
+        || app.message.starts_with("port :")
     {
         Style::default().fg(Color::Red)
     } else {
         Style::default().fg(Color::Yellow)
     };
-    let msg = Span::styled(format!(" {} ", truncate(&app.message, 40)), msg_style);
+    let msg = Span::styled(format!(" {} ", truncate(&app.message, 52)), msg_style);
     f.render_widget(Paragraph::new(Line::from(vec![keys, msg])), area);
 }
 
@@ -838,7 +1010,7 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 fn render_help(f: &mut Frame<'_>, full: Rect, app: &App) {
-    let area = centered(full, 88, 36);
+    let area = centered(full, 92, 40);
     f.render_widget(Clear, area);
     let prefix = format!("ctrl+{}", app.prefix_char);
     let text = vec![
@@ -847,7 +1019,7 @@ fn render_help(f: &mut Frame<'_>, full: Rect, app: &App) {
         h("  PANES (default: NO window is selected)"),
         k("h/j/k/l (arrows)", "pick WORKSPACES / LOG / ITEMS window"),
         k("Enter", "enter the picked window -> CONTENT layer"),
-        k("Esc", "clear filters / status / zoom"),
+        k("Esc", "clear filters / marks / log search / zoom"),
         s(""),
         h("  CONTENT - h/j/k/l act INSIDE the active window"),
         k("ITEMS j/k, h/l", "move selection / switch workspace"),
@@ -857,25 +1029,35 @@ fn render_help(f: &mut Frame<'_>, full: Rect, app: &App) {
         k("LOG g / G / End", "first line / live tail"),
         k("Esc", "back to PANES (cancels VISUAL first)"),
         s(""),
-        h("  LOG: copy + scrollbar"),
+        h("  LOG: search, level filter, copy + export"),
+        k("/ then n / N", "search log lines & jump next / prev match"),
+        k("L", "cycle severity filter (ALL -> WARN+ -> ERROR)"),
+        k("] / [", "jump to next / previous error or exception"),
+        k("S", "save/export active log stream to file"),
         k("Enter", "insert blank separator line(s) at tail"),
         k(
             "C / Ctrl+L / R-click",
             "clear log / open IDEA-style LOG menu",
         ),
-        k("v", "VISUAL: anchor a line selection (j/k extends)"),
-        k("y / Y", "yank line(s) / whole log to system clipboard"),
-        k(
-            "no clipboard",
-            "text is saved to a temp file, message shows path",
-        ),
-        k("right scrollbar", "cursor position over total log lines"),
+        k("v  then  y / Y", "VISUAL line range / yank line(s) or all"),
         s(""),
-        h("  ITEM ACTIONS"),
-        k("Enter", "launch / attach log / pick toolchain"),
+        h("  ITEM & MICROSERVICE ACTIONS"),
+        k("Enter", "launch (or batch launch marked) / attach log"),
+        k(
+            "Space / u",
+            "mark/unmark projects for batch start/stop / clear",
+        ),
+        k("o", "launch overrides (discovered profiles, port, VM)"),
+        k("E", "toggle JVM Eco mode (-Xmx256m, C1 fast startup)"),
+        k("B", "force reactor pre-build & launch/restart"),
+        k("O", "open listening service in default browser"),
+        k("K", "kill port-conflict blocker & retry failed launch"),
         k("/ w b i d a s R", "filter, status filters, stop, restart"),
         k("J / M / c / Tab", "JDK / Maven / launch config pickers"),
-        k("r ? q Q Ctrl+C", "rescan, help, detach, stop-all, exit"),
+        k(
+            "r ? q Q Ctrl+C",
+            "async rescan, help, detach, stop-all, exit",
+        ),
         s(""),
         h(&format!(
             "  PREFIX {prefix}: h/l/j jump into a window; ? q Q g v x z b r [ still work"
@@ -914,6 +1096,91 @@ fn k(key: &str, desc: &str) -> Line<'static> {
         Span::styled(format!("  {:<22}", key), Style::default().fg(Color::Yellow)),
         Span::styled(desc.to_string(), Style::default()),
     ])
+}
+
+fn render_override(f: &mut Frame<'_>, full: Rect, app: &App) {
+    let Some(draft) = &app.override_draft else {
+        return;
+    };
+    let area = centered(full, 78, 17);
+    f.render_widget(Clear, area);
+
+    let active_tokens: Vec<String> = draft
+        .profiles
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut lines: Vec<Line> = Vec::new();
+    if draft.discovered_profiles.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No application-<profile>.* files found; type profile names manually.",
+            Style::default().fg(DIM),
+        )));
+    } else {
+        let mut chip_spans = vec![Span::styled("  Profiles   ", Style::default().fg(DIM))];
+        for (i, prof) in draft.discovered_profiles.iter().enumerate() {
+            let on = active_tokens.iter().any(|t| t == &prof.to_lowercase());
+            let focused_chip = draft.field == 0 && i == draft.chip_cursor;
+            let style = if on {
+                Style::default().fg(Color::Black).bg(Color::Green).bold()
+            } else if focused_chip {
+                Style::default().fg(PICKED).bold()
+            } else {
+                Style::default().fg(DIM)
+            };
+            let prefix = if on { "✓ " } else { "" };
+            chip_spans.push(Span::styled(format!(" [{prefix}{prof}] "), style));
+        }
+        lines.push(Line::from(chip_spans));
+    }
+    lines.push(Line::from(""));
+
+    let fields = [
+        (
+            "Active Profiles",
+            &draft.profiles,
+            "e.g. dev,local (←/→ toggles chips)",
+        ),
+        ("Server Port", &draft.port, "e.g. 8081 (--server.port)"),
+        ("VM Options", &draft.vm_options, "e.g. -Xmx512m -Dfoo=bar"),
+        ("Program Args", &draft.extra_args, "e.g. --debug"),
+    ];
+    for (idx, (name, val, placeholder)) in fields.iter().enumerate() {
+        let selected = draft.field == idx;
+        let marker = if selected { "▸ " } else { "  " };
+        let label_style = if selected {
+            Style::default().fg(ACCENT).bold()
+        } else {
+            Style::default().fg(DIM)
+        };
+        let value_span = if val.is_empty() {
+            if selected {
+                Span::styled(format!("▎{placeholder}"), Style::default().fg(DIM))
+            } else {
+                Span::styled((*placeholder).to_string(), Style::default().fg(DIM))
+            }
+        } else if selected {
+            Span::styled(format!("{val}▎"), Style::default().fg(Color::Yellow).bold())
+        } else {
+            Span::styled((*val).clone(), Style::default())
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker, label_style),
+            Span::styled(format!("{:<16}: ", name), label_style),
+            value_span,
+        ]));
+        lines.push(Line::from(""));
+    }
+
+    let block = Block::bordered()
+        .title(format!(" LAUNCH OVERRIDES · {} ", draft.project_name))
+        .title_bottom(
+            " Tab/↑↓ field · ←/→ toggle profile · Ctrl+U clear · Enter save · Esc cancel ",
+        )
+        .border_style(Style::default().fg(ACCENT));
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_goto(f: &mut Frame<'_>, full: Rect, app: &App) {
@@ -1028,7 +1295,7 @@ fn render_picker(f: &mut Frame<'_>, full: Rect, app: &App, title: &str) {
 }
 
 fn render_confirm(f: &mut Frame<'_>, full: Rect, title: &str, body: &str) {
-    let area = centered(full, 62, 7);
+    let area = centered(full, 68, 7);
     f.render_widget(Clear, area);
     let text = vec![
         Line::from(Span::styled(
@@ -1057,7 +1324,7 @@ fn render_log_menu(f: &mut Frame<'_>, full: Rect, app: &mut App) {
     let Some(menu) = app.log_menu else {
         return;
     };
-    let w = 28u16.min(full.width.max(4));
+    let w = 30u16.min(full.width.max(4));
     let h = (LogMenuItem::ALL.len() as u16 + 2).min(full.height.max(3));
     let x = menu.x.min(full.x + full.width.saturating_sub(w));
     let y = menu.y.min(full.y + full.height.saturating_sub(h));

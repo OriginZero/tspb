@@ -24,6 +24,7 @@ fn launch_config(name: &str, origin: &str) -> LaunchConfig {
         vm_options: String::new(),
         program_args: String::new(),
         active_profiles: String::new(),
+        envs: Vec::new(),
         origin: origin.into(),
     }
 }
@@ -89,6 +90,7 @@ fn fake_inventory() -> Inventory {
             jdk_home: Some(PathBuf::from("/opt/jdk17")),
             work_dir: Some(PathBuf::from("/work/demo-app")),
             ports: vec![18080],
+            memory_mb: Some(256),
             cmdline: "java com.example.DemoApplication".into(),
             managed: false,
             origin: Origin::System,
@@ -291,13 +293,16 @@ fn tui_renders_every_mode_and_layout_without_panic() {
     for mode in [
         Mode::Normal,
         Mode::Filter,
+        Mode::LogSearch,
         Mode::Help,
         Mode::Goto,
         Mode::JdkPicker,
         Mode::MavenPicker,
         Mode::ConfigPicker,
+        Mode::Override,
         Mode::ConfirmStop,
         Mode::ConfirmQuit,
+        Mode::ConfirmKillPort,
         Mode::LogMenu,
     ] {
         app.mode = mode;
@@ -307,9 +312,22 @@ fn tui_renders_every_mode_and_layout_without_panic() {
                 y: 20,
                 selected: 0,
             });
+        } else if mode == Mode::Override {
+            app.override_draft = Some(crate::app::OverrideDraft {
+                project_idx: 0,
+                project_name: "demo-app".into(),
+                field: 0,
+                profiles: "dev".into(),
+                port: "8081".into(),
+                vm_options: "-Xmx512m".into(),
+                extra_args: "--debug".into(),
+                discovered_profiles: vec!["dev".into(), "local".into(), "prod".into()],
+                chip_cursor: 0,
+            });
         }
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     }
+    app.override_draft = None;
     app.log_menu = None;
     app.mode = Mode::Normal;
     for (zoom, sidebar, log) in [
@@ -1720,6 +1738,7 @@ fn managed_app_deduplicates_scanned_java_process_and_inherits_ports() {
         jdk_home: None,
         work_dir: Some(proj_path),
         ports: vec![8080],
+        memory_mb: Some(192),
         cmdline: "java com.example.DemoApplication".into(),
         managed: false,
         origin: Origin::System,
@@ -1800,6 +1819,7 @@ fn unmanaged_running_app_discovers_log_file_and_streams_it() {
         jdk_home: None,
         work_dir: Some(app_dir),
         ports: vec![8080],
+        memory_mb: None,
         cmdline: "java com.example.DemoAppApplication".into(),
         managed: false,
         origin: Origin::System,
@@ -2309,6 +2329,7 @@ fn view_counts_cjk_wrapping_and_scrolled_mouse_click_stay_consistent() {
         jdk_home: None,
         work_dir: None,
         ports: vec![],
+        memory_mb: None,
         cmdline: "java org.other.OtherApp".into(),
         managed: false,
         origin: Origin::System,
@@ -2375,6 +2396,7 @@ fn descendant_process_dedups_even_when_sibling_modules_share_main_class() {
         jdk_home: None,
         work_dir: None,
         ports: vec![7020],
+        memory_mb: None,
         cmdline: "java -cp @temp.argfile org.jeecg.JeecgPartCloudApplication".into(),
         managed: false,
         origin: Origin::System,
@@ -2463,6 +2485,7 @@ fn switching_to_running_service_without_log_clears_previous_stream() {
             jdk_home: None,
             work_dir: Some(mod_a),
             ports: vec![8001],
+            memory_mb: None,
             cmdline: "java com.example.AppA".into(),
             managed: false,
             origin: Origin::System,
@@ -2475,6 +2498,7 @@ fn switching_to_running_service_without_log_clears_previous_stream() {
             jdk_home: None,
             work_dir: Some(mod_b),
             ports: vec![8002],
+            memory_mb: None,
             cmdline: "java com.example.AppB".into(),
             managed: false,
             origin: Origin::System,
@@ -2585,6 +2609,7 @@ fn shared_file_log_and_immediate_move_sync_are_reported() {
             jdk_home: None,
             work_dir: Some(mod_a),
             ports: vec![7017],
+            memory_mb: None,
             cmdline: "java org.jeecg.ProcessApp".into(),
             managed: false,
             origin: Origin::System,
@@ -2597,6 +2622,7 @@ fn shared_file_log_and_immediate_move_sync_are_reported() {
             jdk_home: None,
             work_dir: Some(mod_b),
             ports: vec![7001],
+            memory_mb: None,
             cmdline: "java org.jeecg.SystemApp".into(),
             managed: false,
             origin: Origin::System,
@@ -3179,6 +3205,7 @@ fn idea_style_log_enter_blank_lines_and_right_click_clear_file_log() {
         jdk_home: None,
         work_dir: Some(mod_a),
         ports: vec![8081],
+        memory_mb: None,
         cmdline: "java com.example.AppA".into(),
         managed: false,
         origin: Origin::System,
@@ -3354,6 +3381,7 @@ fn idea_style_shared_file_log_clear_and_blank_lines_are_per_pid() {
             jdk_home: None,
             work_dir: Some(mod_a),
             ports: vec![7017],
+            memory_mb: None,
             cmdline: "java org.jeecg.ProcessApp".into(),
             managed: false,
             origin: Origin::System,
@@ -3366,6 +3394,7 @@ fn idea_style_shared_file_log_clear_and_blank_lines_are_per_pid() {
             jdk_home: None,
             work_dir: Some(mod_b),
             ports: vec![7001],
+            memory_mb: None,
             cmdline: "java org.jeecg.SystemApp".into(),
             managed: false,
             origin: Origin::System,
@@ -3604,4 +3633,647 @@ fn resolve_jdk_priority_user_then_run_cfg_then_idea_misc_then_pom() {
         app.resolve_jdk(&project_with_idea, &cfg_alt).name,
         "liberica-21 (21.0.13)"
     );
+}
+
+#[test]
+fn log_search_level_filter_error_jump_and_file_export() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("tspb-log-power-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let mod_dir = tmp.join("order-svc");
+    let logs_dir = mod_dir.join("logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    let log_file = logs_dir.join("order-svc.log");
+    fs::write(
+        &log_file,
+        "\
+2026-12-24 10:00:01.000 INFO  OrderApp - Booting order-svc with Nacos\n\
+2026-12-24 10:00:02.000 WARN  HikariPool - Slow DB connection pool init\n\
+2026-12-24 10:00:03.000 ERROR OrderService - Failed to create order\n\
+java.lang.IllegalStateException: inventory unavailable\n\
+\tat com.example.OrderService.create(OrderService.java:88)\n\
+\t... 14 common frames omitted\n\
+2026-12-24 10:00:04.000 INFO  NacosWatch - Heartbeat OK\n\
+2026-12-24 10:00:05.000 ERROR PaymentClient - Timeout calling nacos gateway\n",
+    )
+    .unwrap();
+
+    let mut app = test_app();
+    app.cfg.scan_roots = vec![tmp.clone()];
+    app.inv.projects = vec![Project {
+        name: "order-svc".into(),
+        path: mod_dir.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("com.example.OrderApp".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![launch_config("auto", "auto")],
+        origin: Origin::Project,
+    }];
+    app.inv.running = vec![RunningApp {
+        pid: 41001,
+        ancestor_pids: vec![],
+        main_class: "com.example.OrderApp".into(),
+        name: "OrderApp".into(),
+        jdk_home: None,
+        work_dir: Some(mod_dir),
+        ports: vec![8091],
+        memory_mb: Some(184),
+        cmdline: "java com.example.OrderApp".into(),
+        managed: false,
+        origin: Origin::System,
+    }];
+    app.rebuild_rows();
+    app.selected = app
+        .rows
+        .iter()
+        .position(|r| r.group == "RUNNING" && r.label == "OrderApp")
+        .unwrap();
+    app.tick();
+    assert_eq!(app.total_running_memory_mb(), 184);
+    assert!(app.rows[app.selected].detail.contains("184 MB"));
+
+    // Enter LOG content layer.
+    app.handle(Action::Focus(2));
+    assert!(app.is_log_content());
+    let id = app.current_log_id().unwrap();
+    assert_eq!(app.logs_for(&id).len(), 8);
+
+    // `/` inside LOG opens LogSearch (not ITEMS filter), highlights & navigates matches.
+    app.handle(Action::FilterMode);
+    assert_eq!(app.mode, Mode::LogSearch);
+    for ch in "nacos".chars() {
+        app.handle(Action::FilterChar(ch));
+    }
+    app.handle(Action::Enter);
+    assert_eq!(app.mode, Mode::Normal);
+    assert_eq!(app.log_search_matches(), vec![0, 6, 7]);
+    assert_eq!(app.log_cursor, 7, "typing jumps to latest match");
+
+    app.handle(Action::SearchNext); // wraps around to 0
+    assert_eq!(app.log_cursor, 0);
+    app.handle(Action::SearchPrev); // wraps back to 7
+    assert_eq!(app.log_cursor, 7);
+
+    // Unicode-safe case-insensitive span highlighting never panics on CJK/Unicode.
+    let highlighted = crate::ui::log_spans_highlighted("订单 Nacos 网关异常", "nacos");
+    let joined: String = highlighted.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(joined, "订单 Nacos 网关异常");
+    assert!(
+        highlighted
+            .iter()
+            .any(|s| s.style.bg == Some(ratatui::style::Color::Yellow))
+    );
+
+    // Error jump `]` / `[` lands on ERROR / Exception headers.
+    app.log_cursor = 0;
+    app.handle(Action::NextError);
+    assert_eq!(app.log_cursor, 2); // first ERROR
+    app.handle(Action::NextError);
+    assert_eq!(app.log_cursor, 3); // IllegalStateException line
+    app.handle(Action::PrevError);
+    assert_eq!(app.log_cursor, 2);
+
+    // Level filter `L`: ALL -> WARN+ -> ERROR -> ALL, keeping multi-line stack traces intact!
+    app.handle(Action::CycleLogLevel);
+    assert_eq!(app.log_level_filter, LogLevelFilter::WarnPlus);
+    let warn_lines = app.logs_for(&id);
+    assert_eq!(
+        warn_lines.len(),
+        6,
+        "WARN + 2 ERRORs + 3 stack lines: {warn_lines:#?}"
+    );
+    assert!(warn_lines.iter().any(|l| l.contains("Slow DB connection")));
+    assert!(
+        warn_lines
+            .iter()
+            .any(|l| l.contains("OrderService.java:88"))
+    );
+
+    app.handle(Action::CycleLogLevel);
+    assert_eq!(app.log_level_filter, LogLevelFilter::ErrorOnly);
+    let err_lines = app.logs_for(&id);
+    assert_eq!(
+        err_lines.len(),
+        5,
+        "2 ERRORs + 3 stack lines without WARN: {err_lines:#?}"
+    );
+    assert!(!err_lines.iter().any(|l| l.contains("Slow DB connection")));
+    assert!(
+        err_lines
+            .iter()
+            .any(|l| l.contains("common frames omitted"))
+    );
+
+    // Save Log `S` writes the filtered plain text to disk.
+    app.handle(Action::SaveLog);
+    assert!(
+        app.message.starts_with("saved 5 lines to "),
+        "unexpected save message: {}",
+        app.message
+    );
+    let saved_path = PathBuf::from(app.message.trim_start_matches("saved 5 lines to "));
+    assert!(saved_path.is_file());
+    let saved_body = fs::read_to_string(&saved_path).unwrap();
+    assert!(saved_body.contains("OrderService.java:88"));
+    let _ = fs::remove_file(&saved_path);
+
+    app.handle(Action::CycleLogLevel);
+    assert_eq!(app.log_level_filter, LogLevelFilter::All);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn eco_mode_launch_overrides_profile_discovery_and_batch_marks() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("tspb-override-eco-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let res = tmp.join("demo-svc").join("src/main/resources");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(res.join("application-dev.yml"), "server:\n  port: 8081\n").unwrap();
+    fs::write(
+        res.join("bootstrap-local.properties"),
+        "spring.cloud.nacos.config.enabled=false\n",
+    )
+    .unwrap();
+    fs::write(
+        res.join("application.yml"),
+        "spring:\n  config:\n    activate:\n      on-profile: staging\n",
+    )
+    .unwrap();
+    fs::write(
+        res.join("logback-spring.xml"),
+        "<configuration><springProfile name=\"prod, cloud\"/></configuration>",
+    )
+    .unwrap();
+
+    let profiles = crate::scan::project::discover_spring_profiles(&tmp.join("demo-svc"));
+    assert_eq!(profiles, vec!["cloud", "dev", "local", "prod", "staging"]);
+
+    let mut app = test_app();
+    app.inv.projects[0].path = tmp.join("demo-svc");
+    app.rebuild_rows();
+    app.handle(Action::Focus(1)); // CONTENT:ITEMS
+    app.selected = app.rows.iter().position(|r| r.group == "PROJECTS").unwrap();
+
+    // Toggle Eco mode with `E`.
+    assert!(!app.eco_mode);
+    app.handle(Action::ToggleEco);
+    assert!(app.eco_mode);
+
+    // Open Override modal with `o`, toggle discovered profile chip, set port 8095 & VM flag.
+    app.handle(Action::OverrideModal);
+    assert_eq!(app.mode, Mode::Override);
+    app.handle(Action::MoveHorizontal(1)); // toggles "dev" chip (index 1 after "cloud")
+    app.handle(Action::NextConfig); // move to Server Port field
+    for ch in "8095".chars() {
+        app.handle(Action::FilterChar(ch));
+    }
+    app.handle(Action::NextConfig); // move to VM Options field
+    for ch in "-Dtenant=acme".chars() {
+        app.handle(Action::FilterChar(ch));
+    }
+    app.handle(Action::Enter);
+    assert_eq!(app.mode, Mode::Normal);
+
+    let ov = app
+        .overrides
+        .get(&tmp.join("demo-svc"))
+        .expect("override saved");
+    assert_eq!(ov.profiles, "dev");
+    assert_eq!(ov.port, Some(8095));
+    assert_eq!(ov.vm_options, "-Dtenant=acme");
+
+    // Verify Maven invocation includes Eco flags + Override profiles/port/vm.
+    let built_mvn = crate::runner::build_invocation_with_options(
+        &app.inv.projects[0],
+        &app.inv.projects[0].launch_configs[1], // "auto" spring-boot:run
+        None,
+        &app.cfg,
+        &crate::runner::LaunchOptions {
+            override_cfg: Some(ov),
+            eco_mode: app.eco_mode,
+            force_build: false,
+        },
+    );
+    assert!(
+        built_mvn
+            .args
+            .contains(&"-Dspring-boot.run.profiles=dev".to_string())
+    );
+    assert!(
+        built_mvn
+            .args
+            .iter()
+            .any(|a| a.starts_with("-Dspring-boot.run.jvmArguments=")
+                && a.contains("-Dtenant=acme")
+                && a.contains("-Xmx256m")
+                && a.contains("-XX:TieredStopAtLevel=1"))
+    );
+    assert!(
+        built_mvn
+            .args
+            .contains(&"-Dspring-boot.run.arguments=--server.port=8095".to_string())
+    );
+
+    // Verify Gradle invocation forwards profiles & port via `--args=` and JVM opts via env.
+    let built_gradle = crate::runner::build_invocation_with_options(
+        &app.inv.projects[1],
+        &app.inv.projects[1].launch_configs[0],
+        None,
+        &app.cfg,
+        &crate::runner::LaunchOptions {
+            override_cfg: Some(ov),
+            eco_mode: app.eco_mode,
+            force_build: false,
+        },
+    );
+    assert!(
+        built_gradle
+            .args
+            .contains(&"--args=--spring.profiles.active=dev --server.port=8095".to_string())
+    );
+    assert!(
+        built_gradle
+            .gradle_jvm_opts
+            .as_deref()
+            .is_some_and(|v| v.contains("-Xmx256m") && v.contains("-Dtenant=acme"))
+    );
+
+    // Space marks multiple projects; `u` clears marks.
+    app.handle(Action::ToggleMark);
+    app.handle(Action::ToggleMark);
+    assert_eq!(app.marked_projects.len(), 2);
+    app.handle(Action::ClearMarks);
+    assert!(app.marked_projects.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn idea_run_config_parses_envs_working_dir_and_additional_params() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("tspb-idea-envs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let mod_dir = tmp.join("gateway-start");
+    let custom_wd = tmp.join("custom-workdir");
+    fs::create_dir_all(mod_dir.join("src/main/java/demo")).unwrap();
+    fs::create_dir_all(&custom_wd).unwrap();
+    fs::create_dir_all(tmp.join(".idea/runConfigurations")).unwrap();
+    fs::write(
+        mod_dir.join("pom.xml"),
+        "<project><artifactId>gateway-start</artifactId><groupId>org.springframework.boot</groupId></project>",
+    )
+    .unwrap();
+    fs::write(
+        mod_dir.join("src/main/java/demo/GatewayApp.java"),
+        "package demo;\n@SpringBootApplication\npublic class GatewayApp {}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join(".idea/runConfigurations/GatewayApp.xml"),
+        r#"<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="GatewayLocal" type="SpringBootApplicationConfigurationType">
+    <module name="gateway-start" />
+    <option name="SPRING_BOOT_MAIN_CLASS" value="demo.GatewayApp" />
+    <option name="ACTIVE_PROFILES" value="local" />
+    <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/custom-workdir" />
+    <envs>
+      <env name="NACOS_ADDR" value="127.0.0.1:8848" />
+      <env name="NACOS_NAMESPACE" value="dev-ns" />
+    </envs>
+    <additionalParameters>
+      <param>
+        <option name="enabled" value="true" />
+        <option name="name" value="server.port" />
+        <option name="value" value="9000" />
+      </param>
+    </additionalParameters>
+  </configuration>
+</component>"#,
+    )
+    .unwrap();
+
+    let cfg = Config {
+        scan_roots: vec![tmp.clone()],
+        max_depth: 3,
+        strict_roots: true,
+        ..Default::default()
+    };
+    let projects = crate::scan::project::scan(&cfg, &[], &crate::progress::Reporter::silent());
+    let p = projects.iter().find(|p| p.name == "gateway-start").unwrap();
+    let rc = p
+        .launch_configs
+        .iter()
+        .find(|c| c.name == "GatewayLocal")
+        .expect("GatewayLocal parsed");
+    assert_eq!(rc.active_profiles, "local");
+    assert_eq!(
+        rc.envs,
+        vec![
+            ("NACOS_ADDR".into(), "127.0.0.1:8848".into()),
+            ("NACOS_NAMESPACE".into(), "dev-ns".into()),
+        ]
+    );
+    assert_eq!(
+        fs::canonicalize(rc.module_dir.as_ref().unwrap()).unwrap(),
+        fs::canonicalize(&custom_wd).unwrap()
+    );
+    assert!(rc.program_args.contains("--server.port=9000"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn smart_reactor_prebuild_skips_unchanged_tree_and_rebuilds_on_edit_or_force() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!("tspb-smart-skip-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let root = tmp.join("repo");
+    let start = root.join("app-start");
+    let bin = tmp.join("bin");
+    fs::create_dir_all(start.join("src/main/java")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modules><module>app-start</module></modules></project>",
+    )
+    .unwrap();
+    fs::write(
+        start.join("pom.xml"),
+        "<project><artifactId>app-start</artifactId></project>",
+    )
+    .unwrap();
+    fs::write(
+        start.join("src/main/java/App.java"),
+        "public class App {}\n",
+    )
+    .unwrap();
+
+    let win = "@echo off\r\n\
+        echo %* | findstr /C:\"install\" >nul\r\n\
+        if %ERRORLEVEL%==0 (\r\n\
+            echo PREBUILD_RAN\r\n\
+            exit /b 0\r\n\
+        )\r\n\
+        echo Started App in 0.2 seconds\r\n\
+        exit /b 0\r\n";
+    let unix = "#!/bin/sh\n\
+        case \"$*\" in\n\
+          *install*) echo \"PREBUILD_RAN\"; exit 0 ;;\n\
+        esac\n\
+        echo \"Started App in 0.2 seconds\"\n\
+        exit 0\n";
+    let mvn = write_fake_mvn(&bin, "fake-mvn-skip", win, unix);
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: tmp.clone(),
+        version: "17".into(),
+        java: tmp.join("java"),
+        origin: Origin::Env,
+    };
+    let project = Project {
+        name: "app-start".into(),
+        path: start.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("App".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![launch_config("spring-boot:run", "auto")],
+        origin: Origin::Project,
+    };
+    let cfg = Config::default();
+    let mut runner = Runner::new(200);
+
+    let run_to_exit = |runner: &mut Runner, force_build: bool| -> Vec<String> {
+        let id = runner
+            .launch_with_options(
+                &project,
+                &project.launch_configs[0],
+                &jdk,
+                Some(&mvn),
+                &cfg,
+                crate::runner::LaunchOptions {
+                    override_cfg: None,
+                    eco_mode: false,
+                    force_build,
+                },
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            runner.poll();
+            if matches!(
+                runner.managed[&id].state,
+                RunState::Exited | RunState::Failed
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let logs = runner.logs_for(&id);
+        let _ = runner.stop(&id);
+        logs
+    };
+
+    // Wait briefly so initial file mtimes strictly precede build_started_at.
+    std::thread::sleep(Duration::from_millis(50));
+
+    // 1st launch: no stamp yet -> MUST run pre-build.
+    let logs1 = run_to_exit(&mut runner, false);
+    assert!(
+        logs1.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "{logs1:#?}"
+    );
+
+    // 2nd launch with untouched sources -> MUST skip pre-build!
+    let logs2 = run_to_exit(&mut runner, false);
+    assert!(
+        logs2.iter().any(|l| l.contains("[pre-build skipped]")),
+        "expected smart skip on unchanged sources: {logs2:#?}"
+    );
+    assert!(!logs2.iter().any(|l| l.contains("PREBUILD_RAN")));
+
+    // Force-build launch (`B`) -> MUST run pre-build even when sources are unchanged.
+    let logs3 = run_to_exit(&mut runner, true);
+    assert!(
+        logs3.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "{logs3:#?}"
+    );
+
+    // Editing a source file -> MUST invalidate stamp and run pre-build automatically.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(
+        start.join("src/main/java/App.java"),
+        "public class App { int v = 2; }\n",
+    )
+    .unwrap();
+    let logs4 = run_to_exit(&mut runner, false);
+    assert!(
+        logs4.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "source edit must invalidate reactor stamp: {logs4:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn detached_session_persists_log_file_and_reattaches_on_next_open() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("tspb-detach-reattach-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let bin = tmp.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let manifest = tmp.join("sessions.toml");
+
+    let win = "@echo off\r\necho DETACHED_CONSOLE_LINE_1\r\nping -n 25 127.0.0.1 >nul\r\n";
+    let unix = "#!/bin/sh\necho \"DETACHED_CONSOLE_LINE_1\"\nsleep 25\n";
+    let mvn = write_fake_mvn(&bin, "fake-mvn-detach", win, unix);
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: tmp.clone(),
+        version: "17".into(),
+        java: tmp.join("java"),
+        origin: Origin::Env,
+    };
+    let project = Project {
+        name: "detach-svc".into(),
+        path: tmp.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("com.example.DetachApp".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![launch_config("auto", "auto")],
+        origin: Origin::Project,
+    };
+
+    let mut runner = Runner::new(100);
+    let id = runner
+        .launch(
+            &project,
+            &project.launch_configs[0],
+            &jdk,
+            Some(&mvn),
+            &Config::default(),
+        )
+        .unwrap();
+    let detached_pid = runner.managed[&id].pid;
+    let session_log_path = runner.managed[&id].log_path.clone();
+
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        runner.poll();
+        if runner
+            .logs_for(&id)
+            .iter()
+            .any(|l| l.contains("DETACHED_CONSOLE_LINE_1"))
+        {
+            break;
+        }
+    }
+    assert!(
+        runner
+            .logs_for(&id)
+            .iter()
+            .any(|l| l.contains("DETACHED_CONSOLE_LINE_1"))
+    );
+
+    // Detach (simulating `q` exit): managed map clears, but log file & manifest persist!
+    runner.detach_all_to(&manifest);
+    assert!(runner.managed.is_empty());
+    assert!(manifest.is_file());
+    assert!(session_log_path.is_file());
+
+    // Simulate reopening `tspb` where OS process scan reports the child JVM under `detached_pid`.
+    let mut reopened = test_app();
+    reopened.inv.projects = vec![project];
+    reopened.inv.running = vec![RunningApp {
+        pid: 99123,
+        ancestor_pids: vec![detached_pid],
+        main_class: "com.example.DetachApp".into(),
+        name: "DetachApp".into(),
+        jdk_home: None,
+        work_dir: Some(tmp.clone()),
+        ports: vec![8088],
+        memory_mb: Some(140),
+        cmdline: "java com.example.DetachApp".into(),
+        managed: false,
+        origin: Origin::System,
+    }];
+    reopened.reattach_sessions_from(&manifest);
+    let run_idx = reopened
+        .rows
+        .iter()
+        .position(|r| r.group == "RUNNING" && r.label == "DetachApp")
+        .unwrap();
+    assert!(
+        reopened.rows[run_idx].detail.contains("detached"),
+        "row detail should flag detached session: {}",
+        reopened.rows[run_idx].detail
+    );
+    reopened.selected = run_idx;
+    reopened.tick();
+    let attached_id = reopened
+        .current_log_id()
+        .expect("reopened TUI reattaches detached stdout log");
+    let attached_lines = reopened.logs_for(&attached_id);
+    assert!(
+        attached_lines
+            .iter()
+            .any(|l| l.contains("DETACHED_CONSOLE_LINE_1")),
+        "detached console output must survive across TUI restarts: {attached_lines:?}"
+    );
+
+    let _ = Runner::stop_external(detached_pid);
+    // Pruning with no running processes cleans up both manifest and session log file.
+    let remaining = crate::runner::load_live_detached_sessions(&manifest, &[]);
+    assert!(remaining.is_empty());
+    assert!(!session_log_path.exists());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn port_conflict_detector_and_console_decoder_handle_edge_cases() {
+    use crate::runner::{decode_console_bytes, extract_conflict_port};
+
+    let sb_logs = vec![
+        "[18:10:00] ***************************".to_string(),
+        "[18:10:00] APPLICATION FAILED TO START".to_string(),
+        "[18:10:00] Web server failed to start. Port 8080 was already in use.".to_string(),
+    ];
+    assert_eq!(extract_conflict_port(&sb_logs), Some(8080));
+
+    let netty_logs = vec![
+        "[18:11:02] Caused by: java.net.BindException: Address already in use: 0.0.0.0:7017"
+            .to_string(),
+    ];
+    assert_eq!(extract_conflict_port(&netty_logs), Some(7017));
+
+    assert_eq!(
+        extract_conflict_port(&["[18:12:00] INFO Started normally".to_string()]),
+        None
+    );
+
+    // Valid UTF-8 always round-trips verbatim on every OS.
+    assert_eq!(
+        decode_console_bytes("编译成功 🚀".as_bytes()),
+        "编译成功 🚀"
+    );
+
+    // On Windows, raw GBK bytes ("错误: 找不到符号") decode cleanly without `` mojibake.
+    #[cfg(windows)]
+    {
+        // GBK encoding for "错误: 找不到符号":
+        // 错=B4ED 误=CEF3 :=3A ' '=20 找=D5D2 不=B2BB 到=B5BD 符=B7FB 号=BAC5
+        let gbk_bytes: &[u8] = &[
+            0xB4, 0xED, 0xCE, 0xF3, 0x3A, 0x20, 0xD5, 0xD2, 0xB2, 0xBB, 0xB5, 0xBD, 0xB7, 0xFB,
+            0xBA, 0xC5,
+        ];
+        assert_eq!(decode_console_bytes(gbk_bytes), "错误: 找不到符号");
+    }
 }

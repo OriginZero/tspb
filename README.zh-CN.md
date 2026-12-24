@@ -139,6 +139,8 @@ path/to/tspb.exe          # Windows；Linux/macOS 为 tspb
 | `--root DIR [DIR...]` | 显式指定索引目录树，覆盖 cwd 自动定位 |
 | `--wide` | 恢复全局发现：扫描配置的全局目录 + IDEA 最近项目（较慢，项目多） |
 | `--all-modules` | 同时列出 parent / library 等不可启动模块，用于排障 |
+| `--no-build-deps` | 启动前跳过多模块 Maven 上游依赖预构建 |
+| `--eco` | 开启低内存快速启动 JVM 预设（`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`） |
 | `--max-depth N` | 项目扫描深度，默认 6（适配多模块树） |
 | `--launch NAME` | 按项目名/主类/路径匹配一个项目，启动并把日志实时打到 stdout |
 | `--watch-seconds N` | `--launch` 的观察窗口，默认 90 秒；到时（或进程退出）停止进程树 |
@@ -255,6 +257,10 @@ scan roots: <本次索引的仓库根目录>
 
 | 键 | 动作 |
 | --- | --- |
+| `/` 与 `n` / `N` | 在当前日志流内搜索关键字（忽略大小写高亮命中），`n` / `N` 跳转下一处 / 上一处 |
+| `L` | 循环切换日志级别过滤（`ALL → WARN+ → ERROR`），自动保留关联的多行异常堆栈 |
+| `]` / `[` | 直接跳到下一处 / 上一处 `ERROR` 或 `Exception` 行 |
+| `S` | 将当前日志流导出保存为本地纯文本 `.log` 文件 |
 | `Enter` | 在日志末尾插入空行（参考 IDEA 控制台回车空行） |
 | `C` / `Ctrl+L` / 右键 | 清空当前日志 / 在 LOG 窗口打开右键菜单（`Clear All` 等） |
 | `y` | 复制当前行到系统剪贴板 |
@@ -289,10 +295,16 @@ scan roots: <本次索引的仓库根目录>
 | 键 | 动作 |
 | --- | --- |
 | `/` | 输入过滤词（输入期间方向键移动光标，`Enter` / `Esc` 结束） |
+| `Space` / `u` | 勾选 / 取消勾选多个模块以批量启动（`Enter`）、批量停止（`s`）或批量重启（`R`）；`u` 清空勾选 |
+| `o` | 打开无损 **启动参数覆盖弹窗**（自动发现 Spring Profile 芯片点选、临时端口、VM 参数、启动参数） |
+| `E` | 一键开关 **JVM Eco 省内存快速启动模式**（`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`） |
+| `B` | 强制执行 Maven Reactor 上游重编译并启动/重启（绕过源码未改动智能跳过） |
+| `O` | 在默认浏览器中打开选中运行中服务的监听地址（`http://localhost:<port>`） |
+| `K` | 当启动因端口占用（`BindException`）失败时，一键强杀占用端口进程并自动重试拉起 |
 | `w` `b` `i` `d` `a` | 按 `WORKING`(启动中) / `BLOCKED`(失败) / `IDLE`(停止) / `DONE`(运行中) 过滤，`a` 显示全部 |
-| `s` / `R` | 停止 / 重启选中的应用（停止运行中的进程需确认） |
+| `s` / `R` | 停止 / 重启选中（或已勾选）的应用（停止运行中的进程需确认） |
 | `J` / `M` / `c` / `Tab` | 选择 JDK / Maven / IDEA 启动配置 / 循环切换配置 |
-| `r` / `?` | 重新扫描 / 帮助 |
+| `r` / `?` | 后台异步重新扫描 / 帮助 |
 | `g` | Goto picker（在 LOG 窗口里是跳到首行） |
 | `q` / `Q` / `Ctrl+C` | detach / 停止全部并退出 / 退出 |
 
@@ -315,7 +327,7 @@ mvn.cmd spring-boot:run \
 项目自带 `mvnw` / `mvnw.cmd` 时优先使用 wrapper。启动前注入 `JAVA_HOME`、把 `<jdk>/bin` 放到 `PATH` 最前、设置 `MAVEN_HOME`/`M2_HOME`，并移除继承的 `JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS`。若 pom 声明了 `<java.version>`，会自动优先使用该主版本的 JDK。
 
 4. 启动后自动进入 LOG 的 CONTENT 层并处于 `FOLLOW`，stdout/stderr 通过管道实时进入有界 ring buffer；识别到 `Started ... in ... seconds` 自动把状态从 `WORKING` 切到 `DONE`。按 `j/k` 上滚查看历史、`y` 复制行、`v`+`j/k`+`y` 复制一段、`Y` 复制全部、`G` 回到实时尾部。
-5. `s` 停止、`R` 重启、`q` detach。detach 后日志读取线程仍持有管道，子进程不会因管道关闭而中断。
+5. `s` 停止、`R` 重启、`q` detach。托管进程的输出直接落盘至本地会话日志而非匿名管道，退出 `tspb` 后子进程不会收到 `SIGPIPE` 或断管错误；再次打开 `tspb` 时无需常驻守护进程即可自动续接历史与实时控制台日志。
 
 ## 配置
 
@@ -332,7 +344,9 @@ mvn.cmd spring-boot:run \
 | `extra_args` | 追加到每次启动的参数 |
 | `log_capacity` / `tick_ms` | 日志缓冲行数 / 刷新间隔 |
 | `skip_jbr` | 是否排除 IDEA 自带 JBR |
-| `build_reactor_deps` | 默认 true：多模块 Maven 仓库启动/重启前，先在聚合根目录增量构建上游依赖（`-pl <module> -am -B -DskipTests -Dspring-boot.repackage.skip=true install`），避免加载旧版模块产物；`--no-build-deps` 可关闭 |
+| `build_reactor_deps` | 默认 true：多模块 Maven 仓库启动/重启前在聚合根目录增量构建上游依赖，源码未发生变更时自动跳过重复 `install`（按 `B` 可强制构建）；`--no-build-deps` 可关闭 |
+| `eco_mode` | 默认 false：开启低内存快速启动 JVM 预设（`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`），TUI 内可按 `E` 实时切换或加 `--eco` |
+| `color_output` | 默认 true：自动注入 `SPRING_OUTPUT_ANSI_ENABLED=ALWAYS` 保留 Spring Boot 彩色日志 |
 
 ## 已知限制
 

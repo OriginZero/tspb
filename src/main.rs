@@ -66,6 +66,9 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--no-build-deps") {
         cfg.build_reactor_deps = false;
     }
+    if args.iter().any(|a| a == "--eco") {
+        cfg.eco_mode = true;
+    }
     if let Some(d) = arg_value(&args, "--max-depth").and_then(|v| v.parse::<usize>().ok()) {
         cfg.max_depth = d;
     }
@@ -364,30 +367,63 @@ fn launch_cli(mut cfg: config::Config, args: &[String], pattern: &str) -> Result
 }
 
 fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut app::App) -> Result<()> {
+    let mut needs_draw = true;
+    let mut last_tick = Instant::now();
     loop {
-        terminal.draw(|f| ui::render(f, app))?;
+        if needs_draw {
+            terminal.draw(|f| ui::render(f, app))?;
+            needs_draw = false;
+        }
         let tick = Duration::from_millis(app.cfg.tick_ms.max(50));
-        let deadline = Instant::now() + tick;
+        let deadline = last_tick + tick;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if !poll(remaining)? {
+            let now = Instant::now();
+            if now >= deadline {
                 break;
             }
-            let ev = read()?;
-            let action = event::translate(ev, app.prefix_active, app.is_editing(), app.prefix_char);
-            if action == event::Action::Ignored {
-                continue;
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(25));
+            if poll(wait)? {
+                let ev = read()?;
+                let action =
+                    event::translate(ev, app.prefix_active, app.is_editing(), app.prefix_char);
+                if action == event::Action::Ignored {
+                    continue;
+                }
+                app.handle(action);
+                needs_draw = true;
+                break;
             }
-            app.handle(action);
-            break;
+            if app.runner.take_dirty() {
+                needs_draw = true;
+                break;
+            }
         }
-        app.tick();
+        if last_tick.elapsed() >= tick || needs_draw {
+            let prev_rows = app.rows.len();
+            let prev_msg = app.message.clone();
+            let was_rescanning = app.is_rescanning();
+            app.tick();
+            last_tick = Instant::now();
+            if app.runner.take_dirty()
+                || app.rows.len() != prev_rows
+                || app.message != prev_msg
+                || was_rescanning != app.is_rescanning()
+            {
+                needs_draw = true;
+            }
+            // Keep redrawing on tick while viewing an external file:// stream or active managed run.
+            if !needs_draw && app.current_log_id().is_some() {
+                needs_draw = true;
+            }
+        }
         if app.should_quit {
             break;
         }
     }
-    // Detach: managed processes keep running after the client leaves.
-    // Their reader threads still own the stdout/stderr pipes.
+    // Detach: managed processes keep running after the client leaves; their
+    // stdout/stderr write directly to session files recorded in sessions.toml.
     app.runner.detach_all();
     Ok(())
 }
@@ -453,11 +489,16 @@ fn print_scan(cfg: &config::Config) -> Result<()> {
 
     println!("\n-- RUNNING SPRING BOOT APPS --");
     for a in &inv.running {
+        let mem_str = a
+            .memory_mb
+            .map(|m| format!("{m}MB"))
+            .unwrap_or_else(|| "-".into());
         println!(
-            "  {:30} pid={:<8} ports={:?} jdk={} wd={} managed={} [{}]",
+            "  {:30} pid={:<8} ports={:?} ram={:<7} jdk={} wd={} managed={} [{}]",
             a.name,
             a.pid,
             a.ports,
+            mem_str,
             a.jdk_home
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -494,6 +535,7 @@ fn print_cli_help() {
          --wide                    index global roots plus IDEA recent projects\n  \
          --all-modules             also list non-launchable parent/library modules\n  \
          --no-build-deps           skip pre-building Maven reactor dependencies before launch\n  \
+         --eco                     enable low-memory fast-boot JVM preset (-Xmx256m, C1 JIT)\n  \
          --max-depth N             project scan depth (default 6)\n  \
          --jdk SUBSTRING           force a JDK by name (overrides pom version matching)\n  \
          --watch-seconds N         log window for --launch (default 90)\n  \

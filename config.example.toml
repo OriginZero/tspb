@@ -54,3 +54,11 @@ skip_jbr = false
 # at the reactor root before `spring-boot:run`, so edits in sibling modules
 # (e.g. `*-api`, `*-biz`) are compiled and picked up on start/restart.
 build_reactor_deps = true
+
+# Low-memory fast-boot JVM preset (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1`, etc.).
+# Toggleable at any time inside the TUI with `E`, or via `--eco` on the CLI.
+eco_mode = false
+
+# Force Spring Boot ANSI colour output (`SPRING_OUTPUT_ANSI_ENABLED=ALWAYS`) so
+# logs stay colourised inside the TUI pane.
+color_output = true

@@ -66,7 +66,69 @@ pub struct LaunchConfig {
     pub vm_options: String,
     pub program_args: String,
     pub active_profiles: String,
+    pub envs: Vec<(String, String)>,
     pub origin: String,
+}
+
+/// Non-destructive per-project launch parameter overrides configured inside the TUI.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LaunchOverride {
+    pub profiles: String,
+    pub port: Option<u16>,
+    pub vm_options: String,
+    pub extra_args: String,
+}
+
+impl LaunchOverride {
+    pub fn is_empty(&self) -> bool {
+        self.profiles.trim().is_empty()
+            && self.port.is_none()
+            && self.vm_options.trim().is_empty()
+            && self.extra_args.trim().is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.profiles.trim().is_empty() {
+            parts.push(format!("profile={}", self.profiles.trim()));
+        }
+        if let Some(port) = self.port {
+            parts.push(format!(":{port}"));
+        }
+        if !self.vm_options.trim().is_empty() {
+            parts.push(format!("vm={}", self.vm_options.trim()));
+        }
+        if !self.extra_args.trim().is_empty() {
+            parts.push(format!("args={}", self.extra_args.trim()));
+        }
+        parts.join(" ")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogLevelFilter {
+    #[default]
+    All,
+    WarnPlus,
+    ErrorOnly,
+}
+
+impl LogLevelFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::WarnPlus,
+            Self::WarnPlus => Self::ErrorOnly,
+            Self::ErrorOnly => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::WarnPlus => "WARN+",
+            Self::ErrorOnly => "ERROR",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +196,8 @@ pub struct RunningApp {
     pub jdk_home: Option<PathBuf>,
     pub work_dir: Option<PathBuf>,
     pub ports: Vec<u16>,
+    /// Resident physical memory (RSS) in MiB, when available from OS scan.
+    pub memory_mb: Option<u64>,
     pub cmdline: String,
     pub managed: bool,
     pub origin: Origin,

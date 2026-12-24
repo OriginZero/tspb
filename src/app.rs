@@ -1,13 +1,13 @@
 use crate::config::Config;
 use crate::event::{Action, parse_prefix};
 use crate::model::*;
-use crate::runner::Runner;
+use crate::runner::{LaunchOptions, Runner, SessionRecord};
 use crate::scan;
 use anyhow::Result;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -46,13 +46,16 @@ pub enum Layer {
 pub enum Mode {
     Normal,
     Filter,
+    LogSearch,
     Help,
     Goto,
     JdkPicker,
     MavenPicker,
     ConfigPicker,
+    Override,
     ConfirmStop,
     ConfirmQuit,
+    ConfirmKillPort,
     LogMenu,
 }
 
@@ -99,15 +102,19 @@ pub enum LogMenuItem {
     CopyLine,
     CopyAll,
     FollowTail,
+    CycleLevel,
+    SaveToFile,
 }
 
 impl LogMenuItem {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::ClearAll,
         Self::InsertBlankLine,
         Self::CopyLine,
         Self::CopyAll,
         Self::FollowTail,
+        Self::CycleLevel,
+        Self::SaveToFile,
     ];
 
     pub fn label(self, has_selection: bool) -> &'static str {
@@ -118,6 +125,8 @@ impl LogMenuItem {
             Self::CopyLine => "Copy Line",
             Self::CopyAll => "Copy All",
             Self::FollowTail => "Scroll to End",
+            Self::CycleLevel => "Cycle Level Filter",
+            Self::SaveToFile => "Save Log to File",
         }
     }
 
@@ -128,6 +137,8 @@ impl LogMenuItem {
             Self::CopyLine => "y",
             Self::CopyAll => "Y",
             Self::FollowTail => "G",
+            Self::CycleLevel => "L",
+            Self::SaveToFile => "S",
         }
     }
 }
@@ -177,6 +188,36 @@ pub struct FileLogOverlay {
     pub blank_seqs: Vec<u64>,
 }
 
+#[derive(Clone, Debug)]
+pub struct OverrideDraft {
+    pub project_idx: usize,
+    pub project_name: String,
+    pub field: usize, // 0 = profiles, 1 = port, 2 = vm_options, 3 = extra_args
+    pub profiles: String,
+    pub port: String,
+    pub vm_options: String,
+    pub extra_args: String,
+    pub discovered_profiles: Vec<String>,
+    pub chip_cursor: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PortConflict {
+    pub project_idx: usize,
+    pub project_name: String,
+    pub port: u16,
+    pub blocker_pid: u32,
+    pub blocker_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveLogSnapshot {
+    pub id: String,
+    pub pid: Option<u32>,
+    pub lines: Vec<String>,
+    pub shared_counts: Option<(usize, usize)>,
+}
+
 pub type LogFileCache = RefCell<HashMap<(Option<usize>, Option<u32>), (Instant, Option<PathBuf>)>>;
 
 pub struct App {
@@ -207,6 +248,13 @@ pub struct App {
     pub jdk_pinned: bool,
     pub active_maven: usize,
     pub active_config: HashMap<String, usize>,
+    pub eco_mode: bool,
+    pub overrides: HashMap<PathBuf, LaunchOverride>,
+    pub override_draft: Option<OverrideDraft>,
+    pub marked_projects: HashSet<PathBuf>,
+    pub detached_sessions: Vec<SessionRecord>,
+    pub port_conflict: Option<PortConflict>,
+    pub confirm_batch_pids: Vec<u32>,
     pub selected_log_id: Option<String>,
     pub selected_log_pid: Option<u32>,
     pub file_logs: HashMap<String, FileLogState>,
@@ -216,6 +264,8 @@ pub struct App {
     pub log_scroll: usize,
     /// Absolute index of the yank/scroll cursor inside the log ring buffer.
     pub log_cursor: usize,
+    pub log_search: String,
+    pub log_level_filter: LogLevelFilter,
     /// The stream and pid the LOG pane showed last tick; a change resets scroll/follow.
     pub shown_log_id: Option<String>,
     pub shown_log_pid: Option<u32>,
@@ -239,6 +289,7 @@ pub struct App {
     pub hitboxes: Hitboxes,
     pub last_proc_refresh: Instant,
     proc_scan_rx: Option<std::sync::mpsc::Receiver<Vec<RunningApp>>>,
+    rescan_rx: Option<std::sync::mpsc::Receiver<Result<Inventory>>>,
 }
 
 impl App {
@@ -246,6 +297,7 @@ impl App {
     /// progress worker) in UI state, including the first status line.
     pub fn from_inventory(cfg: Config, inv: Inventory) -> Self {
         let mut app = Self::with_inventory(cfg, inv);
+        app.reattach_sessions_from(&crate::runner::default_manifest_path());
         let dir = app
             .scan_root
             .file_name()
@@ -262,9 +314,19 @@ impl App {
         app
     }
 
+    pub fn reattach_sessions_from(&mut self, manifest_path: &Path) {
+        self.detached_sessions =
+            crate::runner::load_live_detached_sessions(manifest_path, &self.inv.running);
+        if !self.detached_sessions.is_empty() {
+            self.log_file_cache.borrow_mut().clear();
+            self.rebuild_rows();
+        }
+    }
+
     /// Build UI state from a pre-built inventory. Keeps the state machine and
     /// renderer testable without a real filesystem scan.
     pub fn with_inventory(cfg: Config, inv: Inventory) -> Self {
+        let eco_mode = cfg.eco_mode;
         let mut app = Self {
             runner: Runner::new(cfg.log_capacity),
             inv,
@@ -290,6 +352,13 @@ impl App {
             jdk_pinned: cfg.preferred_jdk.is_some(),
             active_maven: 0,
             active_config: HashMap::new(),
+            eco_mode,
+            overrides: HashMap::new(),
+            override_draft: None,
+            marked_projects: HashSet::new(),
+            detached_sessions: Vec::new(),
+            port_conflict: None,
+            confirm_batch_pids: Vec::new(),
             selected_log_id: None,
             selected_log_pid: None,
             file_logs: HashMap::new(),
@@ -298,6 +367,8 @@ impl App {
             log_follow: true,
             log_scroll: 0,
             log_cursor: 0,
+            log_search: String::new(),
+            log_level_filter: LogLevelFilter::All,
             shown_log_id: None,
             shown_log_pid: None,
             visual_anchor: None,
@@ -314,6 +385,7 @@ impl App {
             hitboxes: Hitboxes::default(),
             last_proc_refresh: Instant::now(),
             proc_scan_rx: None,
+            rescan_rx: None,
             cfg,
         };
         app.pick_default_tools();
@@ -326,7 +398,31 @@ impl App {
     }
 
     pub fn is_editing(&self) -> bool {
-        matches!(self.mode, Mode::Filter | Mode::Goto)
+        matches!(
+            self.mode,
+            Mode::Filter | Mode::Goto | Mode::LogSearch | Mode::Override
+        )
+    }
+
+    pub fn is_rescanning(&self) -> bool {
+        self.rescan_rx.is_some()
+    }
+
+    pub fn total_running_memory_mb(&self) -> u64 {
+        self.inv.running.iter().filter_map(|a| a.memory_mb).sum()
+    }
+
+    pub fn is_row_marked(&self, row: &Row) -> bool {
+        match row.kind {
+            RowKind::App {
+                project: Some(pi), ..
+            } => self
+                .inv
+                .projects
+                .get(pi)
+                .is_some_and(|p| self.marked_projects.contains(&p.path)),
+            _ => false,
+        }
     }
 
     fn pick_default_tools(&mut self) {
@@ -487,24 +583,27 @@ impl App {
             let mut managed_list: Vec<_> = self.runner.managed.values().collect();
             managed_list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.pid.cmp(&b.pid)));
             for m in managed_list {
-                let ports = self
+                let matched_sys = self
                     .inv
                     .running
                     .iter()
-                    .find_map(|a| {
-                        if self.managed_matches_running(m, a) && !a.ports.is_empty() {
-                            Some(format!(
-                                " · :{}",
-                                a.ports
-                                    .iter()
-                                    .map(u16::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            ))
-                        } else {
-                            None
-                        }
+                    .find(|a| self.managed_matches_running(m, a));
+                let ports = matched_sys
+                    .filter(|a| !a.ports.is_empty())
+                    .map(|a| {
+                        format!(
+                            " · :{}",
+                            a.ports
+                                .iter()
+                                .map(u16::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
                     })
+                    .unwrap_or_default();
+                let mem = matched_sys
+                    .and_then(|a| a.memory_mb)
+                    .map(|mb| format!(" · {mb} MB"))
                     .unwrap_or_default();
 
                 let phase = if m.is_building() {
@@ -526,8 +625,8 @@ impl App {
                     origin: Origin::Idea,
                     state: m.state,
                     detail: format!(
-                        "pid {} · started {} · managed{}{}",
-                        m.pid, m.started_at, phase, ports
+                        "pid {} · started {} · managed{}{}{}",
+                        m.pid, m.started_at, phase, ports, mem
                     ),
                 });
             }
@@ -547,6 +646,19 @@ impl App {
                             .join(",")
                     )
                 };
+                let mem = a
+                    .memory_mb
+                    .map(|mb| format!(" · {mb} MB"))
+                    .unwrap_or_default();
+                let detached_tag = if self
+                    .detached_sessions
+                    .iter()
+                    .any(|s| crate::runner::session_matches_running_app(s, a))
+                {
+                    " · detached"
+                } else {
+                    ""
+                };
                 rows.push(Row {
                     kind: RowKind::App {
                         project: self.match_running_project(a),
@@ -556,7 +668,10 @@ impl App {
                     label: a.name.clone(),
                     origin: Origin::System,
                     state: RunState::Running,
-                    detail: format!("pid {} · {}{}", a.pid, a.main_class, ports),
+                    detail: format!(
+                        "pid {} · {}{}{}{}",
+                        a.pid, a.main_class, detached_tag, ports, mem
+                    ),
                 });
             }
         }
@@ -569,6 +684,12 @@ impl App {
                     .config_of(i)
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| "spring-boot:run".into());
+                let ov_badge = self
+                    .overrides
+                    .get(&p.path)
+                    .filter(|ov| !ov.is_empty())
+                    .map(|ov| format!(" [{}] ·", ov.summary()))
+                    .unwrap_or_default();
                 rows.push(Row {
                     kind: RowKind::App {
                         project: Some(i),
@@ -578,7 +699,13 @@ impl App {
                     label: p.name.clone(),
                     origin: p.origin,
                     state,
-                    detail: format!("{} · {} · {}", p.build.label(), cfg_name, p.path.display()),
+                    detail: format!(
+                        "{} · {}{} {}",
+                        p.build.label(),
+                        cfg_name,
+                        ov_badge,
+                        p.path.display()
+                    ),
                 });
             }
         }
@@ -772,6 +899,18 @@ impl App {
             return cached.clone();
         }
         let running_app = pid.and_then(|p| self.inv.running.iter().find(|a| a.pid == p));
+        if let Some(a) = running_app
+            && let Some(rec) = self
+                .detached_sessions
+                .iter()
+                .find(|s| crate::runner::session_matches_running_app(s, a) && s.log_path.is_file())
+        {
+            let found = Some(rec.log_path.clone());
+            self.log_file_cache
+                .borrow_mut()
+                .insert(key, (Instant::now(), found.clone()));
+            return found;
+        }
         let project_obj = project.and_then(|pi| self.inv.projects.get(pi));
 
         let project_path = project_obj.map(|p| p.path.as_path());
@@ -1009,6 +1148,7 @@ impl App {
         out
     }
 
+    #[cfg(test)]
     pub fn shared_log_counts(&self, id: &str) -> Option<(usize, usize)> {
         let raw = self.read_raw_file_entries(id)?;
         let filtered = self.filter_shared_entries(id, &raw)?;
@@ -1016,15 +1156,27 @@ impl App {
         Some((filtered.len() + blanks, raw.len() + blanks))
     }
 
-    pub fn logs_for(&self, id: &str) -> Vec<String> {
+    fn raw_logs_for(&self, id: &str) -> (Vec<String>, Option<(usize, usize)>) {
         if let Some(raw) = self.read_raw_file_entries(id) {
-            let entries = self.filter_shared_entries(id, &raw).unwrap_or(raw);
-            return self.merge_file_blanks(id, entries);
+            let blanks = self.file_blank_seqs(id).len();
+            if let Some(filtered) = self.filter_shared_entries(id, &raw) {
+                let counts = Some((filtered.len() + blanks, raw.len() + blanks));
+                return (self.merge_file_blanks(id, filtered), counts);
+            }
+            return (self.merge_file_blanks(id, raw), None);
         }
-        self.runner.logs_for(id)
+        (self.runner.logs_for(id), None)
+    }
+
+    pub fn logs_for(&self, id: &str) -> Vec<String> {
+        let (lines, _) = self.raw_logs_for(id);
+        filter_lines_by_level(lines, self.log_level_filter)
     }
 
     pub fn log_len_of(&self, id: &str) -> usize {
+        if self.log_level_filter != LogLevelFilter::All {
+            return self.logs_for(id).len();
+        }
         if let Some(raw) = self.read_raw_file_entries(id) {
             let count = self
                 .filter_shared_entries(id, &raw)
@@ -1032,6 +1184,30 @@ impl App {
             return count + self.file_blank_seqs(id).len();
         }
         self.runner.log_len(id)
+    }
+
+    /// Build a single-frame snapshot of the active log stream so DETAIL and LOG
+    /// renderers share one read/filter pass instead of repeating it three times.
+    pub fn active_log_snapshot(&self) -> Option<ActiveLogSnapshot> {
+        let id = self.current_log_id()?;
+        let pid = if id.starts_with("file://") {
+            self.current_row()
+                .and_then(|r| match r.kind {
+                    RowKind::App { pid: Some(p), .. } => Some(p),
+                    _ => None,
+                })
+                .or(self.selected_log_pid)
+        } else {
+            self.runner.managed.get(&id).map(|m| m.pid)
+        };
+        let (raw_lines, shared_counts) = self.raw_logs_for(&id);
+        let lines = filter_lines_by_level(raw_lines, self.log_level_filter);
+        Some(ActiveLogSnapshot {
+            id,
+            pid,
+            lines,
+            shared_counts,
+        })
     }
 
     // ---------------------------------------------------------------- actions
@@ -1059,10 +1235,14 @@ impl App {
         match self.mode {
             Mode::Normal => self.handle_normal(action),
             Mode::Filter => self.handle_filter(action),
+            Mode::LogSearch => self.handle_log_search(action),
             Mode::Goto => self.handle_goto(action),
             Mode::Help => self.handle_help(action),
             Mode::JdkPicker | Mode::MavenPicker | Mode::ConfigPicker => self.handle_picker(action),
-            Mode::ConfirmStop | Mode::ConfirmQuit => self.handle_confirm(action),
+            Mode::Override => self.handle_override(action),
+            Mode::ConfirmStop | Mode::ConfirmQuit | Mode::ConfirmKillPort => {
+                self.handle_confirm(action)
+            }
             Mode::LogMenu => self.handle_log_menu(action),
         }
     }
@@ -1106,6 +1286,17 @@ impl App {
                 return self.copy_log(action == Action::CopyAll);
             }
             Action::ClearLog if self.is_log_content() => return self.clear_log(),
+            Action::FilterMode if self.is_log_content() => {
+                self.mode = Mode::LogSearch;
+                self.log_search.clear();
+                return;
+            }
+            Action::SearchNext if self.is_log_content() => return self.step_log_search(1),
+            Action::SearchPrev if self.is_log_content() => return self.step_log_search(-1),
+            Action::CycleLogLevel if self.is_log_content() => return self.cycle_log_level(),
+            Action::NextError if self.is_log_content() => return self.step_log_error(1),
+            Action::PrevError if self.is_log_content() => return self.step_log_error(-1),
+            Action::SaveLog if self.is_log_content() => return self.save_log_to_file(),
             Action::Goto | Action::Home if self.is_log_content() => {
                 return self.log_jump(0, false);
             }
@@ -1207,7 +1398,28 @@ impl App {
             }
             Action::Stop => self.stop_selected(),
             Action::Restart => self.restart_selected(),
-            Action::Refresh => self.refresh_all(),
+            Action::ForceBuildLaunch => self.force_build_selected(),
+            Action::Refresh => self.request_rescan(),
+            Action::ToggleEco => {
+                self.eco_mode = !self.eco_mode;
+                self.cfg.eco_mode = self.eco_mode;
+                self.message = format!(
+                    "JVM Eco mode {} (-Xms64m -Xmx256m -XX:TieredStopAtLevel=1)",
+                    if self.eco_mode { "ON" } else { "OFF" }
+                );
+            }
+            Action::OverrideModal => self.open_override_modal(),
+            Action::OpenBrowser => self.open_browser_selected(),
+            Action::ToggleMark => self.toggle_mark_selected(),
+            Action::ClearMarks => {
+                if !self.marked_projects.is_empty() {
+                    self.marked_projects.clear();
+                    self.message = "cleared all marked projects".into();
+                }
+            }
+            Action::ResolvePortConflict => self.open_port_conflict_resolver(),
+            Action::SaveLog => self.save_log_to_file(),
+            Action::CycleLogLevel => self.cycle_log_level(),
             Action::Focus(n) => self.set_focus(n),
             Action::ToggleSidebar => {
                 self.show_sidebar = !self.show_sidebar;
@@ -1293,7 +1505,13 @@ impl App {
                 self.message = "log scroll mode - PgUp/PgDn, End to follow".into();
             }
             Action::Mouse(m) => self.handle_mouse(m),
-            Action::FilterChar(_) => {}
+            Action::FilterChar(_) | Action::FilterClear | Action::MoveHorizontal(_) => {}
+            Action::SearchNext | Action::SearchPrev => {
+                self.message = "log search navigation needs the LOG window (/ to search)".into();
+            }
+            Action::NextError | Action::PrevError => {
+                self.message = "error jump (]/[) works inside the LOG window".into();
+            }
             // The actions below were already handled by the layer-aware match
             // above when relevant; these arms keep the match exhaustive and give
             // `v` its old "toggle the log pane" meaning outside the LOG window.
@@ -1320,6 +1538,10 @@ impl App {
                 self.filter.pop();
                 self.rebuild_rows();
             }
+            Action::FilterClear => {
+                self.filter.clear();
+                self.rebuild_rows();
+            }
             Action::Enter | Action::Esc => {
                 if action == Action::Esc {
                     self.filter.clear();
@@ -1329,6 +1551,144 @@ impl App {
             }
             Action::Move(_) => {}
             _ => {}
+        }
+    }
+
+    fn handle_log_search(&mut self, action: Action) {
+        match action {
+            Action::FilterChar(c) => {
+                self.log_search.push(c);
+                self.jump_to_latest_log_match();
+            }
+            Action::FilterBackspace => {
+                self.log_search.pop();
+                if !self.log_search.is_empty() {
+                    self.jump_to_latest_log_match();
+                }
+            }
+            Action::FilterClear => {
+                self.log_search.clear();
+            }
+            Action::Enter => {
+                self.mode = Mode::Normal;
+                if !self.log_search.is_empty() {
+                    let hits = self.log_search_matches().len();
+                    self.message = format!(
+                        "search '{}': {} match(es) · n/N next/prev",
+                        self.log_search, hits
+                    );
+                }
+            }
+            Action::Esc => {
+                self.log_search.clear();
+                self.mode = Mode::Normal;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_override(&mut self, action: Action) {
+        let Some(mut draft) = self.override_draft.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match action {
+            Action::NextConfig | Action::Move(1) => {
+                draft.field = (draft.field + 1) % 4;
+                self.override_draft = Some(draft);
+            }
+            Action::Move(-1) => {
+                draft.field = (draft.field + 3) % 4;
+                self.override_draft = Some(draft);
+            }
+            Action::MoveHorizontal(d)
+                if draft.field == 0 && !draft.discovered_profiles.is_empty() =>
+            {
+                let len = draft.discovered_profiles.len() as i32;
+                let next = (draft.chip_cursor as i32 + d).rem_euclid(len) as usize;
+                draft.chip_cursor = next;
+                let chosen = &draft.discovered_profiles[next];
+                toggle_csv_token(&mut draft.profiles, chosen);
+                self.override_draft = Some(draft);
+            }
+            Action::FilterChar(c) => {
+                match draft.field {
+                    0 => draft.profiles.push(c),
+                    1 => {
+                        if c.is_ascii_digit() && draft.port.len() < 5 {
+                            draft.port.push(c);
+                        }
+                    }
+                    2 => draft.vm_options.push(c),
+                    _ => draft.extra_args.push(c),
+                }
+                self.override_draft = Some(draft);
+            }
+            Action::FilterBackspace => {
+                match draft.field {
+                    0 => {
+                        draft.profiles.pop();
+                    }
+                    1 => {
+                        draft.port.pop();
+                    }
+                    2 => {
+                        draft.vm_options.pop();
+                    }
+                    _ => {
+                        draft.extra_args.pop();
+                    }
+                }
+                self.override_draft = Some(draft);
+            }
+            Action::FilterClear => {
+                let cur_empty = match draft.field {
+                    0 => draft.profiles.is_empty(),
+                    1 => draft.port.is_empty(),
+                    2 => draft.vm_options.is_empty(),
+                    _ => draft.extra_args.is_empty(),
+                };
+                if cur_empty {
+                    draft.profiles.clear();
+                    draft.port.clear();
+                    draft.vm_options.clear();
+                    draft.extra_args.clear();
+                } else {
+                    match draft.field {
+                        0 => draft.profiles.clear(),
+                        1 => draft.port.clear(),
+                        2 => draft.vm_options.clear(),
+                        _ => draft.extra_args.clear(),
+                    }
+                }
+                self.override_draft = Some(draft);
+            }
+            Action::Enter => {
+                let port = draft.port.trim().parse::<u16>().ok().filter(|&p| p > 0);
+                let ov = LaunchOverride {
+                    profiles: draft.profiles.trim().to_string(),
+                    port,
+                    vm_options: draft.vm_options.trim().to_string(),
+                    extra_args: draft.extra_args.trim().to_string(),
+                };
+                if let Some(proj) = self.inv.projects.get(draft.project_idx) {
+                    if ov.is_empty() {
+                        self.overrides.remove(&proj.path);
+                        self.message = format!("cleared launch overrides for {}", proj.name);
+                    } else {
+                        self.message = format!("overrides for {}: {}", proj.name, ov.summary());
+                        self.overrides.insert(proj.path.clone(), ov);
+                    }
+                }
+                self.mode = Mode::Normal;
+                self.rebuild_rows();
+            }
+            Action::Esc => {
+                self.mode = Mode::Normal;
+            }
+            _ => {
+                self.override_draft = Some(draft);
+            }
         }
     }
 
@@ -1401,9 +1761,9 @@ impl App {
 
     fn handle_help(&mut self, action: Action) {
         match action {
-            Action::Move(d) => self.help_scroll = clamp_move(self.help_scroll, d, 40),
-            Action::PageDown => self.help_scroll = clamp_move(self.help_scroll, 10, 40),
-            Action::PageUp => self.help_scroll = clamp_move(self.help_scroll, -10, 40),
+            Action::Move(d) => self.help_scroll = clamp_move(self.help_scroll, d, 58),
+            Action::PageDown => self.help_scroll = clamp_move(self.help_scroll, 10, 58),
+            Action::PageUp => self.help_scroll = clamp_move(self.help_scroll, -10, 58),
             Action::Home => self.help_scroll = 0,
             Action::Enter | Action::Esc | Action::Help => self.mode = Mode::Normal,
             Action::Quit(_) => self.should_quit = true,
@@ -1461,13 +1821,57 @@ impl App {
         if !confirm && !cancel {
             return;
         }
-        let was_stop = self.mode == Mode::ConfirmStop;
+        let prev_mode = self.mode;
         self.mode = Mode::Normal;
         if !confirm {
             self.confirm_pid = None;
+            self.confirm_batch_pids.clear();
             return;
         }
-        if was_stop {
+        if prev_mode == Mode::ConfirmKillPort {
+            if let Some(conflict) = self.port_conflict.take() {
+                let mut stopped_ok = true;
+                if let Some(m) = self.runner.find_by_pid(conflict.blocker_pid) {
+                    let id = m.id.clone();
+                    if let Err(e) = self.stop_managed(&id) {
+                        self.message = format!("failed to stop pid {}: {e}", conflict.blocker_pid);
+                        stopped_ok = false;
+                    }
+                } else if let Err(e) = Runner::stop_external(conflict.blocker_pid) {
+                    self.message = format!("failed to kill pid {}: {e}", conflict.blocker_pid);
+                    stopped_ok = false;
+                }
+                if stopped_ok {
+                    self.inv.running.retain(|a| a.pid != conflict.blocker_pid);
+                    std::thread::sleep(Duration::from_millis(150));
+                    let _ = self.launch_project(conflict.project_idx);
+                }
+            }
+            return;
+        }
+        if prev_mode == Mode::ConfirmStop {
+            if !self.confirm_batch_pids.is_empty() {
+                let pids = std::mem::take(&mut self.confirm_batch_pids);
+                let mut stopped = 0usize;
+                for pid in pids {
+                    if let Some(m) = self.runner.find_by_pid(pid) {
+                        let id = m.id.clone();
+                        if self.stop_managed(&id).is_ok() {
+                            stopped += 1;
+                        }
+                    } else if Runner::stop_external(pid).is_ok() {
+                        self.file_logs.retain(|_, s| s.pid != Some(pid));
+                        self.file_log_overlays.retain(|(_, p), _| *p != Some(pid));
+                        self.inv.running.retain(|a| a.pid != pid);
+                        stopped += 1;
+                    }
+                }
+                self.reset_log_stream();
+                self.rebuild_rows();
+                self.request_process_refresh();
+                self.message = format!("batch stopped {stopped} service(s)");
+                return;
+            }
             if let Some(pid) = self.confirm_pid.take() {
                 if let Some(m) = self.runner.find_by_pid(pid) {
                     let id = m.id.clone();
@@ -1513,6 +1917,8 @@ impl App {
                 let last = self.log_len().saturating_sub(1);
                 self.log_jump(last, true);
             }
+            LogMenuItem::CycleLevel => self.cycle_log_level(),
+            LogMenuItem::SaveToFile => self.save_log_to_file(),
         }
     }
 
@@ -1538,6 +1944,8 @@ impl App {
             Action::CopyLine => self.execute_log_menu_item(LogMenuItem::CopyLine),
             Action::CopyAll => self.execute_log_menu_item(LogMenuItem::CopyAll),
             Action::End | Action::Goto => self.execute_log_menu_item(LogMenuItem::FollowTail),
+            Action::CycleLogLevel => self.execute_log_menu_item(LogMenuItem::CycleLevel),
+            Action::SaveLog => self.execute_log_menu_item(LogMenuItem::SaveToFile),
             Action::Mouse(m) => {
                 let (x, y) = (m.column, m.row);
                 match m.kind {
@@ -1730,6 +2138,9 @@ impl App {
         }
         self.filter.clear();
         self.status_filter = None;
+        self.log_search.clear();
+        self.log_level_filter = LogLevelFilter::All;
+        self.marked_projects.clear();
         self.message.clear();
         self.zoom = None;
         self.rebuild_rows();
@@ -1811,6 +2222,164 @@ impl App {
     fn log_page(&mut self, d: i32) {
         let step = self.log_view_height.max(1) as i32;
         self.log_step(d * step);
+    }
+
+    pub fn log_search_matches(&self) -> Vec<usize> {
+        let needle = self.log_search.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let Some(id) = self.current_log_id() else {
+            return Vec::new();
+        };
+        self.logs_for(&id)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                crate::runner::plain_text(l)
+                    .to_lowercase()
+                    .contains(&needle)
+                    .then_some(i)
+            })
+            .collect()
+    }
+
+    fn jump_to_latest_log_match(&mut self) {
+        let hits = self.log_search_matches();
+        if let Some(&last_hit) = hits.last() {
+            self.log_follow = false;
+            self.log_cursor = last_hit;
+            self.sync_log_view();
+        }
+    }
+
+    fn step_log_search(&mut self, dir: i32) {
+        if self.log_search.trim().is_empty() {
+            self.message = "no active log search - press / inside LOG".into();
+            return;
+        }
+        let hits = self.log_search_matches();
+        if hits.is_empty() {
+            self.message = format!("no log lines match '{}'", self.log_search);
+            return;
+        }
+        let next_pos = if dir >= 0 {
+            hits.iter()
+                .position(|&idx| idx > self.log_cursor)
+                .unwrap_or(0)
+        } else {
+            hits.iter()
+                .rposition(|&idx| idx < self.log_cursor)
+                .unwrap_or(hits.len() - 1)
+        };
+        self.log_follow = false;
+        self.log_cursor = hits[next_pos];
+        self.sync_log_view();
+        self.message = format!(
+            "match {}/{} for '{}'",
+            next_pos + 1,
+            hits.len(),
+            self.log_search
+        );
+    }
+
+    fn cycle_log_level(&mut self) {
+        self.log_level_filter = self.log_level_filter.next();
+        self.visual_anchor = None;
+        let total = self.log_len();
+        if self.log_follow || self.log_cursor >= total {
+            self.log_cursor = total.saturating_sub(1);
+        }
+        self.sync_log_view();
+        self.message = format!(
+            "log level filter -> {} ({} line(s))",
+            self.log_level_filter.label(),
+            total
+        );
+    }
+
+    fn step_log_error(&mut self, dir: i32) {
+        let Some(id) = self.current_log_id() else {
+            self.message = "no active log stream".into();
+            return;
+        };
+        let lines = self.logs_for(&id);
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| is_error_header_line(&crate::runner::plain_text(l)).then_some(i))
+            .collect();
+        if hits.is_empty() {
+            self.message = "no error or exception lines in active stream".into();
+            return;
+        }
+        let next_pos = if dir >= 0 {
+            hits.iter()
+                .position(|&idx| idx > self.log_cursor)
+                .unwrap_or(0)
+        } else {
+            hits.iter()
+                .rposition(|&idx| idx < self.log_cursor)
+                .unwrap_or(hits.len() - 1)
+        };
+        self.log_follow = false;
+        self.log_cursor = hits[next_pos];
+        self.sync_log_view();
+        self.message = format!(
+            "error {}/{} (line {})",
+            next_pos + 1,
+            hits.len(),
+            hits[next_pos] + 1
+        );
+    }
+
+    pub fn save_log_to_file(&mut self) {
+        let Some(id) = self.current_log_id() else {
+            self.message = "no active log stream to save".into();
+            return;
+        };
+        let lines: Vec<String> = self
+            .logs_for(&id)
+            .iter()
+            .map(|l| crate::runner::plain_text(l))
+            .collect();
+        if lines.is_empty() {
+            self.message = "log is empty".into();
+            return;
+        }
+        let label = self
+            .current_row()
+            .map(|r| r.label.as_str())
+            .unwrap_or("spring-boot");
+        let slug: String = label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(36)
+            .collect();
+        let dir = std::env::temp_dir().join("tspb-logs");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.message = format!("save failed: {e}");
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let path = dir.join(format!(
+            "{}-{stamp}.log",
+            if slug.is_empty() { "app" } else { &slug }
+        ));
+        match std::fs::write(&path, lines.join("\n")) {
+            Ok(()) => {
+                self.message = format!("saved {} lines to {}", lines.len(), path.display());
+            }
+            Err(e) => {
+                self.message = format!("save failed: {e}");
+            }
+        }
     }
 
     /// Keep the yank cursor inside the visible window (unless following the tail).
@@ -1971,6 +2540,10 @@ impl App {
                 self.message = format!("Maven -> {}", self.maven_label());
             }
             RowKind::App { project, pid } => {
+                if !self.marked_projects.is_empty() && row.group == "PROJECTS" {
+                    self.launch_marked_projects(false);
+                    return;
+                }
                 if pid.is_some() || matches!(row.state, RunState::Running | RunState::Starting) {
                     self.selected_log_id = self.current_log_id();
                     self.enter_pane(Focus::Log);
@@ -2018,6 +2591,10 @@ impl App {
     }
 
     pub fn launch_project(&mut self, pi: usize) -> Result<String> {
+        self.launch_project_ext(pi, false)
+    }
+
+    pub fn launch_project_ext(&mut self, pi: usize, force_build: bool) -> Result<String> {
         if self.inv.jdks.is_empty() {
             anyhow::bail!("no JDK discovered - press r to rescan or set preferred_jdk in config");
         }
@@ -2027,9 +2604,22 @@ impl App {
         };
         let jdk = self.resolve_jdk(&project, &cfg);
         let maven = self.inv.mavens.get(self.active_maven).cloned();
+        let override_cfg = self.overrides.get(&project.path).cloned();
+        let opts = LaunchOptions {
+            override_cfg: override_cfg.as_ref(),
+            eco_mode: self.eco_mode,
+            force_build,
+        };
+        if self
+            .port_conflict
+            .as_ref()
+            .is_some_and(|c| c.project_idx == pi)
+        {
+            self.port_conflict = None;
+        }
         match self
             .runner
-            .launch(&project, &cfg, &jdk, maven.as_ref(), &self.cfg)
+            .launch_with_options(&project, &cfg, &jdk, maven.as_ref(), &self.cfg, opts)
         {
             Ok(id) => {
                 let is_building = self
@@ -2045,15 +2635,16 @@ impl App {
                 self.log_follow = true;
                 self.rebuild_rows();
                 self.sync_log_view();
+                let eco_tag = if self.eco_mode { " [ECO]" } else { "" };
                 self.message = if is_building {
                     format!(
-                        "building deps for {} with {} ({}) · live log below",
-                        project.name, jdk.name, jdk.version
+                        "building deps for {}{} with {} ({}) · live log below",
+                        project.name, eco_tag, jdk.name, jdk.version
                     )
                 } else {
                     format!(
-                        "launched {} with {} ({}) · log is live",
-                        project.name, jdk.name, jdk.version
+                        "launched {}{} with {} ({}) · log is live",
+                        project.name, eco_tag, jdk.name, jdk.version
                     )
                 };
                 self.request_process_refresh();
@@ -2099,6 +2690,32 @@ impl App {
     }
 
     fn stop_selected(&mut self) {
+        if !self.marked_projects.is_empty() {
+            let mut pids = Vec::new();
+            for (pi, p) in self.inv.projects.iter().enumerate() {
+                if !self.marked_projects.contains(&p.path) {
+                    continue;
+                }
+                if let Some(m) = self.runner.find_by_project(&p.path)
+                    && matches!(m.state, RunState::Starting | RunState::Running)
+                {
+                    pids.push(m.pid);
+                } else if let Some(a) = self
+                    .inv
+                    .running
+                    .iter()
+                    .find(|a| self.match_running_project(a) == Some(pi))
+                    && !pids.contains(&a.pid)
+                {
+                    pids.push(a.pid);
+                }
+            }
+            if !pids.is_empty() {
+                self.confirm_batch_pids = pids;
+                self.mode = Mode::ConfirmStop;
+                return;
+            }
+        }
         let Some(row) = self.current_row().cloned() else {
             return;
         };
@@ -2126,6 +2743,18 @@ impl App {
     }
 
     fn restart_selected(&mut self) {
+        self.restart_or_build_selected(false);
+    }
+
+    fn force_build_selected(&mut self) {
+        self.restart_or_build_selected(true);
+    }
+
+    fn restart_or_build_selected(&mut self, force_build: bool) {
+        if !self.marked_projects.is_empty() {
+            self.launch_marked_projects(force_build);
+            return;
+        }
         let Some(row) = self.current_row().cloned() else {
             return;
         };
@@ -2135,7 +2764,7 @@ impl App {
             ..
         } = row.kind
         else {
-            self.message = "no project to restart".into();
+            self.message = "no project selected".into();
             return;
         };
         if let Some(pid) = pid {
@@ -2147,12 +2776,242 @@ impl App {
                 return;
             }
         }
-        if let Err(e) = self.launch_project(pi) {
-            self.message = format!("restart failed: {e:#}");
+        if let Err(e) = self.launch_project_ext(pi, force_build) {
+            self.message = format!("launch failed: {e:#}");
         }
     }
 
-    fn refresh_all(&mut self) {
+    fn toggle_mark_selected(&mut self) {
+        let Some(row) = self.current_row().cloned() else {
+            return;
+        };
+        let RowKind::App {
+            project: Some(pi), ..
+        } = row.kind
+        else {
+            self.message = "mark works on project/app rows".into();
+            return;
+        };
+        let path = self.inv.projects[pi].path.clone();
+        if !self.marked_projects.remove(&path) {
+            self.marked_projects.insert(path);
+        }
+        let count = self.marked_projects.len();
+        if self.selected + 1 < self.rows.len() && self.rows[self.selected + 1].group == row.group {
+            self.select_row(self.selected + 1);
+        }
+        self.message = if count == 0 {
+            "no projects marked".into()
+        } else {
+            format!("{count} project(s) marked · Enter launch · R restart · s stop · u clear")
+        };
+    }
+
+    fn launch_marked_projects(&mut self, force_build: bool) {
+        let targets: Vec<usize> = self
+            .inv
+            .projects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| self.marked_projects.contains(&p.path).then_some(i))
+            .collect();
+        let mut started = 0usize;
+        for pi in targets {
+            let path = self.inv.projects[pi].path.clone();
+            if let Some(m) = self.runner.find_by_project(&path)
+                && matches!(m.state, RunState::Starting | RunState::Running)
+            {
+                if force_build {
+                    let id = m.id.clone();
+                    let _ = self.stop_managed(&id);
+                } else {
+                    continue;
+                }
+            }
+            if self.launch_project_ext(pi, force_build).is_ok() {
+                started += 1;
+            }
+        }
+        self.message = format!(
+            "batch launched {started} of {} marked project(s)",
+            self.marked_projects.len()
+        );
+    }
+
+    fn open_override_modal(&mut self) {
+        let Some(pi) = self.current_row().and_then(|r| match r.kind {
+            RowKind::App {
+                project: Some(i), ..
+            } => Some(i),
+            _ => None,
+        }) else {
+            self.message = "select a project first to override launch parameters".into();
+            return;
+        };
+        let proj = &self.inv.projects[pi];
+        let existing = self.overrides.get(&proj.path).cloned().unwrap_or_default();
+        let discovered_profiles = crate::scan::project::discover_spring_profiles(&proj.path);
+        self.override_draft = Some(OverrideDraft {
+            project_idx: pi,
+            project_name: proj.name.clone(),
+            field: 0,
+            profiles: existing.profiles,
+            port: existing.port.map(|p| p.to_string()).unwrap_or_default(),
+            vm_options: existing.vm_options,
+            extra_args: existing.extra_args,
+            discovered_profiles,
+            chip_cursor: 0,
+        });
+        self.mode = Mode::Override;
+    }
+
+    fn selected_service_port(&self) -> Option<u16> {
+        let row = self.current_row()?;
+        let RowKind::App { project, pid } = row.kind else {
+            return None;
+        };
+        if let Some(p) = pid {
+            if let Some(m) = self.runner.find_by_pid(p)
+                && let Some(port) = self
+                    .inv
+                    .running
+                    .iter()
+                    .find(|a| self.managed_matches_running(m, a))
+                    .and_then(|a| a.ports.first().copied())
+            {
+                return Some(port);
+            }
+            if let Some(port) = self
+                .inv
+                .running
+                .iter()
+                .find(|a| a.pid == p)
+                .and_then(|a| a.ports.first().copied())
+            {
+                return Some(port);
+            }
+        }
+        project
+            .and_then(|pi| self.inv.projects.get(pi))
+            .and_then(|proj| self.overrides.get(&proj.path))
+            .and_then(|ov| ov.port)
+    }
+
+    fn open_browser_selected(&mut self) {
+        let Some(port) = self.selected_service_port() else {
+            self.message = "no listening port detected for the selected row".into();
+            return;
+        };
+        let url = format!("http://localhost:{port}");
+        match open_url_in_browser(&url) {
+            Ok(()) => self.message = format!("opened {url} in default browser"),
+            Err(e) => self.message = format!("failed to open {url}: {e}"),
+        }
+    }
+
+    fn open_port_conflict_resolver(&mut self) {
+        if self.port_conflict.is_none()
+            && let Some(row) = self.current_row()
+            && let RowKind::App {
+                project: Some(pi),
+                pid: Some(pid),
+            } = row.kind
+            && let Some(m) = self.runner.find_by_pid(pid)
+        {
+            let id = m.id.clone();
+            self.detect_port_conflict_for(&id, Some(pi));
+        }
+        if self.port_conflict.is_some() {
+            self.mode = Mode::ConfirmKillPort;
+        } else {
+            self.message = "no active port conflict detected on failed launches".into();
+        }
+    }
+
+    fn detect_port_conflict_for(&mut self, id: &str, project_hint: Option<usize>) {
+        let logs = self.runner.logs_for(id);
+        let Some(port) = crate::runner::extract_conflict_port(&logs) else {
+            return;
+        };
+        let Some(project_idx) = project_hint.or_else(|| {
+            let ppath = &self.runner.managed.get(id)?.project_path;
+            self.inv.projects.iter().position(|p| &p.path == ppath)
+        }) else {
+            return;
+        };
+        let owner = scan::process::find_port_owner(port).or_else(|| {
+            self.inv
+                .running
+                .iter()
+                .find(|a| a.ports.contains(&port))
+                .map(|a| (a.pid, a.name.clone()))
+        });
+        if let Some((blocker_pid, blocker_name)) = owner {
+            let project_name = self.inv.projects[project_idx].name.clone();
+            self.message = format!(
+                "port :{port} occupied by {blocker_name} (pid {blocker_pid}) · press K to kill & retry"
+            );
+            self.port_conflict = Some(PortConflict {
+                project_idx,
+                project_name,
+                port,
+                blocker_pid,
+                blocker_name,
+            });
+        } else {
+            self.message = format!("launch failed: port :{port} is already in use");
+        }
+    }
+
+    pub fn request_rescan(&mut self) {
+        if self.rescan_rx.is_some() {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rescan_rx = Some(rx);
+        self.message = "rescanning workspace in background…".into();
+        if std::thread::Builder::new()
+            .name("tspb-rescan".into())
+            .spawn(move || {
+                let _ = tx.send(scan::collect(&cfg));
+            })
+            .is_err()
+        {
+            self.rescan_rx = None;
+            self.refresh_all();
+        }
+    }
+
+    fn poll_rescan(&mut self) {
+        let Some(rx) = self.rescan_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(inv)) => {
+                self.rescan_rx = None;
+                self.log_file_cache.borrow_mut().clear();
+                self.inv = inv;
+                self.active_jdk = self.active_jdk.min(self.inv.jdks.len().saturating_sub(1));
+                self.active_maven = self
+                    .active_maven
+                    .min(self.inv.mavens.len().saturating_sub(1));
+                self.prune_stopped_file_logs();
+                self.rebuild_rows();
+                self.message = format!("rescanned: {}", self.inv.summary());
+            }
+            Ok(Err(e)) => {
+                self.rescan_rx = None;
+                self.message = format!("rescan failed: {e}");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.rescan_rx = None;
+            }
+        }
+    }
+
+    pub fn refresh_all(&mut self) {
         self.log_file_cache.borrow_mut().clear();
         match scan::collect(&self.cfg) {
             Ok(inv) => {
@@ -2190,6 +3049,14 @@ impl App {
             Ok(running) => {
                 self.proc_scan_rx = None;
                 self.inv.running = running;
+                self.detached_sessions.retain(|rec| {
+                    rec.log_path.is_file()
+                        && self
+                            .inv
+                            .running
+                            .iter()
+                            .any(|a| crate::runner::session_matches_running_app(rec, a))
+                });
                 self.log_file_cache.borrow_mut().clear();
                 self.prune_stopped_file_logs();
                 self.rebuild_rows();
@@ -2279,7 +3146,7 @@ impl App {
                             slice = rest;
                         }
                     }
-                    let text = String::from_utf8_lossy(slice);
+                    let text = crate::runner::decode_console_bytes(slice);
                     for line in text.lines() {
                         state.lines.push_back(FileLogLine {
                             seq: state.next_seq,
@@ -2381,6 +3248,10 @@ impl App {
         if poll.changed {
             self.rebuild_rows();
         }
+        for failed_id in &poll.newly_failed {
+            self.detect_port_conflict_for(failed_id, None);
+        }
+        self.poll_rescan();
         self.poll_file_logs();
         self.sync_log_target();
         // While following the tail, every new line scrolls into view. An app
@@ -2777,4 +3648,155 @@ fn file_ends_with_newline(path: &Path, len: u64) -> bool {
     }
     let mut byte = [0u8; 1];
     file.read_exact(&mut byte).is_ok_and(|()| byte[0] == b'\n')
+}
+
+fn toggle_csv_token(csv: &mut String, token: &str) {
+    let mut items: Vec<String> = csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if let Some(pos) = items.iter().position(|x| x.eq_ignore_ascii_case(token)) {
+        items.remove(pos);
+    } else {
+        items.push(token.to_string());
+    }
+    *csv = items.join(",");
+}
+
+fn strip_runner_stamp(plain: &str) -> &str {
+    let b = plain.as_bytes();
+    if b.len() >= 11
+        && b[0] == b'['
+        && b[3] == b':'
+        && b[6] == b':'
+        && b[9] == b']'
+        && b[10] == b' '
+    {
+        &plain[11..]
+    } else {
+        plain
+    }
+}
+
+pub(crate) fn is_error_header_line(plain: &str) -> bool {
+    let body = strip_runner_stamp(plain);
+    let lower = body.to_lowercase();
+    has_boundary_token(&lower, "error")
+        || has_boundary_token(&lower, "fatal")
+        || has_boundary_token(&lower, "severe")
+        || lower.contains("exception")
+        || lower.contains("caused by:")
+        || lower.contains("application failed to start")
+        || lower.contains("build failure")
+        || lower.contains("[pre-build failed")
+        || lower.contains("[launch failed")
+}
+
+fn is_warn_header_line(plain: &str) -> bool {
+    let body = strip_runner_stamp(plain);
+    let lower = body.to_lowercase();
+    has_boundary_token(&lower, "warn") || has_boundary_token(&lower, "warning")
+}
+
+fn is_info_or_lower_header_line(plain: &str) -> bool {
+    let body = strip_runner_stamp(plain);
+    if body.starts_with("$ ")
+        || body.starts_with("  JDK ")
+        || body.starts_with("[pre-build]")
+        || body.starts_with("[pre-build skipped]")
+        || body.starts_with("[pre-build succeeded]")
+    {
+        return true;
+    }
+    let lower = body.to_lowercase();
+    has_boundary_token(&lower, "info")
+        || has_boundary_token(&lower, "debug")
+        || has_boundary_token(&lower, "trace")
+}
+
+fn is_stack_continuation_line(plain: &str) -> bool {
+    let body = strip_runner_stamp(plain);
+    if body.is_empty() {
+        return false;
+    }
+    if body.starts_with('\t') || body.starts_with("  ") {
+        return true;
+    }
+    let trimmed = body.trim_start();
+    trimmed.starts_with("at ")
+        || trimmed.starts_with("Caused by:")
+        || trimmed.starts_with("Suppressed:")
+        || trimmed.starts_with("... ")
+}
+
+/// Filter log lines by minimum severity (`All`, `WarnPlus`, `ErrorOnly`) while
+/// preserving multi-line exception stack traces attached to matching records.
+pub(crate) fn filter_lines_by_level(lines: Vec<String>, level: LogLevelFilter) -> Vec<String> {
+    if level == LogLevelFilter::All {
+        return lines;
+    }
+    let mut out = Vec::new();
+    let mut keep_continuation = false;
+    for raw in lines {
+        if raw.is_empty() {
+            out.push(raw);
+            continue;
+        }
+        let plain = crate::runner::plain_text(&raw);
+        if is_error_header_line(&plain) {
+            keep_continuation = true;
+            out.push(raw);
+        } else if is_warn_header_line(&plain) {
+            keep_continuation = level == LogLevelFilter::WarnPlus;
+            if keep_continuation {
+                out.push(raw);
+            }
+        } else if is_info_or_lower_header_line(&plain) {
+            keep_continuation = false;
+        } else if keep_continuation
+            && (is_stack_continuation_line(&plain)
+                || !starts_with_log_timestamp(strip_runner_stamp(&plain)))
+        {
+            out.push(raw);
+        } else {
+            keep_continuation = false;
+        }
+    }
+    out
+}
+
+fn open_url_in_browser(url: &str) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
 }

@@ -139,6 +139,8 @@ Toolchain: `rust-toolchain.toml` only pins the `stable` channel and the `rustfmt
 | `--root DIR [DIR...]` | Index these trees instead of auto-locating from cwd |
 | `--wide` | Global discovery: configured global roots plus IDEA recent projects (slower, many projects) |
 | `--all-modules` | Also list non-launchable parent / library modules |
+| `--no-build-deps` | Skip pre-building Maven reactor dependencies before launch |
+| `--eco` | Enable the low-memory fast-boot JVM preset (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`) |
 | `--max-depth N` | Project scan depth, default 6 (fits multi-module trees) |
 | `--launch NAME` | Match one project by name / main class / path, start it, stream its log to stdout |
 | `--watch-seconds N` | Observation window for `--launch`, default 90s; the process tree is stopped when it elapses or the app exits |
@@ -255,6 +257,10 @@ The scrollbar on the right shows where the line cursor sits in the whole log, an
 
 | Key | Action |
 | --- | --- |
+| `/` then `n` / `N` | Search inside the active log stream (case-insensitive highlight) and jump next / previous match |
+| `L` | Cycle log severity filter (`ALL → WARN+ → ERROR`), preserving attached multi-line stack traces |
+| `]` / `[` | Jump directly to the next / previous error or exception line |
+| `S` | Save / export the active log stream (plain text) to a local `.log` file |
 | `Enter` | Insert blank separator line(s) at tail (IDEA-style) |
 | `C` / `Ctrl+L` / Right-click | Clear the active log / open the LOG context menu |
 | `y` | Copy the current line to the system clipboard |
@@ -289,10 +295,16 @@ Press the prefix, release it, then press a key — that key belongs to the TUI a
 | Key | Action |
 | --- | --- |
 | `/` | Type a filter (arrow keys move the caret, `Enter` / `Esc` finishes) |
+| `Space` / `u` | Mark / unmark multiple projects for batch start (`Enter`), batch stop (`s`) or batch restart (`R`); `u` clears marks |
+| `o` | Open non-destructive **Launch Overrides** (auto-discovered Spring profile chips, server port, VM options, program args) |
+| `E` | Toggle **JVM Eco Mode** (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 -XX:MaxMetaspaceSize=192m`) |
+| `B` | Force a fresh Maven reactor pre-build and launch / restart (bypasses smart unchanged-source skip) |
+| `O` | Open the selected running service (`http://localhost:<port>`) in the default browser |
+| `K` | Kill the OS process occupying a conflicting port (`BindException`) and relaunch immediately |
 | `w` `b` `i` `d` `a` | Filter by `WORKING` / `BLOCKED` / `IDLE` / `DONE`; `a` shows everything |
-| `s` / `R` | Stop / restart the selected app (stopping a running process asks first) |
+| `s` / `R` | Stop / restart the selected (or marked) app (stopping a running process asks first) |
 | `J` / `M` / `c` / `Tab` | Pick JDK / Maven / IDEA run configuration / cycle configurations |
-| `r` / `?` | Rescan / help |
+| `r` / `?` | Async background rescan / help |
 | `g` | Goto picker (in the LOG pane it jumps to the first line) |
 | `q` / `Q` / `Ctrl+C` | Detach / stop everything and quit / quit |
 
@@ -315,7 +327,7 @@ mvn.cmd spring-boot:run \
 A `mvnw` / `mvnw.cmd` wrapper in the project wins over a global Maven. Before launching it injects `JAVA_HOME`, prepends `<jdk>/bin` to `PATH`, sets `MAVEN_HOME` / `M2_HOME`, and strips inherited `JAVA_TOOL_OPTIONS` / `_JAVA_OPTIONS`. If the pom declares `<java.version>`, the JDK with that major version is preferred.
 
 4. After launch the LOG CONTENT layer opens in `FOLLOW` mode; stdout/stderr stream through a pipe into a bounded ring buffer, and `Started ... in ... seconds` flips the status from `WORKING` to `DONE`. Use `j/k` to scroll back, `y` to copy a line, `v` + `j/k` + `y` to copy a range, `Y` for everything, `G` to return to the live tail.
-5. `s` stops, `R` restarts, `q` detaches. After detaching the log reader still holds the pipe, so the child process is not interrupted by a closed pipe.
+5. `s` stops, `R` restarts, `q` detaches. Managed processes write directly to session log files on disk rather than anonymous pipes, so detaching never causes `SIGPIPE` / broken pipes — and reopening `tspb` automatically re-attaches live console logs for still-running detached sessions without any background daemon.
 
 ## Configuration
 
@@ -332,7 +344,9 @@ A `mvnw` / `mvnw.cmd` wrapper in the project wins over a global Maven. Before la
 | `extra_args` | Arguments appended to every launch |
 | `log_capacity` / `tick_ms` | Log buffer lines / redraw interval |
 | `skip_jbr` | Exclude IDEA's bundled JBR |
-| `build_reactor_deps` | Default true: in multi-module Maven repos, incrementally install upstream reactor dependencies (`-pl <module> -am -B -DskipTests -Dspring-boot.repackage.skip=true install`) before `spring-boot:run`; `--no-build-deps` disables it |
+| `build_reactor_deps` | Default true: in multi-module Maven repos, incrementally install upstream reactor dependencies (`-pl <module> -am -B -DskipTests -Dspring-boot.repackage.skip=true install`) before `spring-boot:run`, automatically skipping redundant rebuilds when reactor sources are unchanged (`B` forces rebuild); `--no-build-deps` disables it |
+| `eco_mode` | Default false: enable low-memory fast-boot JVM preset (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`); toggleable live with `E` or `--eco` |
+| `color_output` | Default true: export `SPRING_OUTPUT_ANSI_ENABLED=ALWAYS` so Spring Boot keeps ANSI log colours |
 
 ## Known limitations
 

@@ -24,6 +24,8 @@ pub enum Action {
     Vim(char),
     /// Relative movement, used by text editing and by programmatic callers.
     Move(i32),
+    /// Horizontal movement inside multi-field modals (e.g. profile chips).
+    MoveHorizontal(i32),
     PageUp,
     PageDown,
     Home,
@@ -33,9 +35,11 @@ pub enum Action {
     FilterMode,
     FilterChar(char),
     FilterBackspace,
+    FilterClear,
     StatusFilter(char),
     Stop,
     Restart,
+    ForceBuildLaunch,
     Refresh,
     Focus(u8), // 0 = sidebar, 1 = list, 2 = log
     ToggleSidebar,
@@ -49,6 +53,12 @@ pub enum Action {
     MavenPicker,
     ConfigPicker,
     NextConfig,
+    OverrideModal,
+    ToggleEco,
+    ToggleMark,
+    ClearMarks,
+    OpenBrowser,
+    ResolvePortConflict,
     CopyMode,
     /// `v`: start/end a visual line selection in the log pane.
     Visual,
@@ -58,6 +68,16 @@ pub enum Action {
     CopyAll,
     /// `C` / `Ctrl+L`: clear the active log stream.
     ClearLog,
+    /// `n` / `N`: jump to next / previous search hit in LOG.
+    SearchNext,
+    SearchPrev,
+    /// `L`: cycle LOG level filter (`ALL -> WARN+ -> ERROR`).
+    CycleLogLevel,
+    /// `]` / `[`: jump to next / previous error or exception line in LOG.
+    NextError,
+    PrevError,
+    /// `S`: save/export active log stream to a file.
+    SaveLog,
     Mouse(MouseEvent),
 }
 
@@ -92,15 +112,20 @@ fn translate_key(k: KeyEvent, prefix_active: bool, editing: bool, prefix_char: c
     }
 
     if editing {
+        if is_ctrl(&k) && matches!(k.code, KeyCode::Char('u') | KeyCode::Char('l')) {
+            return Action::FilterClear;
+        }
         return match k.code {
             KeyCode::Esc => Action::Esc,
             KeyCode::Enter => Action::Enter,
+            KeyCode::Tab => Action::NextConfig,
+            KeyCode::BackTab => Action::Move(-1),
             KeyCode::Backspace => Action::FilterBackspace,
             KeyCode::Char(c) if plain(&k) || k.modifiers.contains(KeyModifiers::SHIFT) => {
                 Action::FilterChar(c)
             }
-            KeyCode::Left => Action::Move(-1),
-            KeyCode::Right => Action::Move(1),
+            KeyCode::Left => Action::MoveHorizontal(-1),
+            KeyCode::Right => Action::MoveHorizontal(1),
             KeyCode::Up => Action::Move(-1),
             KeyCode::Down => Action::Move(1),
             _ => Action::None,
@@ -172,11 +197,24 @@ fn translate_key(k: KeyEvent, prefix_active: bool, editing: bool, prefix_char: c
         KeyCode::Char('Q') => Action::Quit(true),
         KeyCode::Char('s') | KeyCode::Char('x') => Action::Stop,
         KeyCode::Char('R') => Action::Restart,
+        KeyCode::Char('B') => Action::ForceBuildLaunch,
         KeyCode::Char('r') => Action::Refresh,
         KeyCode::Char('J') => Action::JdkPicker,
         KeyCode::Char('M') => Action::MavenPicker,
         KeyCode::Char('c') => Action::ConfigPicker,
+        KeyCode::Char('o') => Action::OverrideModal,
+        KeyCode::Char('O') => Action::OpenBrowser,
+        KeyCode::Char('E') => Action::ToggleEco,
+        KeyCode::Char(' ') => Action::ToggleMark,
+        KeyCode::Char('u') => Action::ClearMarks,
+        KeyCode::Char('K') => Action::ResolvePortConflict,
         KeyCode::Char('C') => Action::ClearLog,
+        KeyCode::Char('n') => Action::SearchNext,
+        KeyCode::Char('N') => Action::SearchPrev,
+        KeyCode::Char('L') => Action::CycleLogLevel,
+        KeyCode::Char(']') => Action::NextError,
+        KeyCode::Char('[') => Action::PrevError,
+        KeyCode::Char('S') => Action::SaveLog,
         KeyCode::Char('v') => Action::Visual,
         // Full screen the window under the cursor; App decides per layer.
         KeyCode::Char('z') => Action::Vim('z'),

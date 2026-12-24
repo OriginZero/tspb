@@ -35,13 +35,15 @@ pub fn scan_tracked(rep: &Reporter) -> Vec<RunningApp> {
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .with_memory(),
     );
     let mut out = Vec::new();
 
     for (pid, proc) in sys.processes() {
         let pname = proc.name().to_string_lossy().to_lowercase();
-        if !pname.starts_with("java") || pname.contains("javaw") {
+        if !pname.starts_with("java") {
             continue;
         }
         let cmd: Vec<String> = proc
@@ -76,6 +78,8 @@ pub fn scan_tracked(rep: &Reporter) -> Vec<RunningApp> {
             .or(mvn_dir)
             .or_else(|| extract_work_dir_from_argfile(&cmd));
         let ports = extract_ports(&joined);
+        let mem_bytes = proc.memory();
+        let memory_mb = (mem_bytes > 0).then_some((mem_bytes / (1024 * 1024)).max(1));
 
         out.push(RunningApp {
             pid: pid.as_u32(),
@@ -85,6 +89,7 @@ pub fn scan_tracked(rep: &Reporter) -> Vec<RunningApp> {
             jdk_home,
             work_dir,
             ports,
+            memory_mb,
             cmdline: joined,
             managed: false,
             origin: Origin::System,
@@ -316,6 +321,25 @@ fn enrich_listening_ports(apps: &mut [RunningApp]) {
             }
         }
     }
+}
+
+/// Look up the OS process `(pid, process_name)` currently listening on `port`.
+pub fn find_port_owner(port: u16) -> Option<(u32, String)> {
+    let listening = collect_listening_ports();
+    let (&pid, _) = listening.iter().find(|(_, ports)| ports.contains(&port))?;
+    let sys_pid = sysinfo::Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[sys_pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let pname = sys
+        .process(sys_pid)
+        .map(|p| p.name().to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "process".into());
+    Some((pid, pname))
 }
 
 fn collect_listening_ports() -> HashMap<u32, Vec<u16>> {

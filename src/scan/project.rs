@@ -302,6 +302,156 @@ pub(crate) fn find_maven_reactor(module_dir: &Path) -> Option<MavenReactor> {
     })
 }
 
+/// Return the newest modification timestamp among `pom.xml` and source/resource
+/// files inside a Maven reactor tree (excluding `target/`, `.git/`, `.idea/`, `logs/`).
+pub(crate) fn latest_reactor_source_mtime(reactor_root: &Path) -> Option<std::time::SystemTime> {
+    const SOURCE_EXTS: &[&str] = &[
+        "java",
+        "kt",
+        "kts",
+        "groovy",
+        "scala",
+        "xml",
+        "yml",
+        "yaml",
+        "properties",
+        "json",
+        "sql",
+    ];
+    let mut latest: Option<std::time::SystemTime> = None;
+    let walker = WalkDir::new(reactor_root)
+        .max_depth(8)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !is_skipped(e));
+    for entry in walker.filter_map(Result::ok).take(25_000) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let relevant = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| SOURCE_EXTS.iter().any(|k| ext.eq_ignore_ascii_case(k)));
+        if !relevant {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(mod_time) = meta.modified()
+        {
+            latest = Some(match latest {
+                Some(prev) if prev >= mod_time => prev,
+                _ => mod_time,
+            });
+        }
+    }
+    latest
+}
+
+/// Discover available Spring profiles from `application-<profile>.*`, `bootstrap-<profile>.*`,
+/// multi-document `on-profile` rules, and `<springProfile>` tags under `project_dir`.
+pub fn discover_spring_profiles(project_dir: &Path) -> Vec<String> {
+    let mut profiles: Vec<String> = Vec::new();
+    let mut push_prof = |raw: &str| {
+        for part in raw.split([',', '|', '&', '(', ')']) {
+            let clean = part
+                .trim()
+                .trim_matches(['"', '\'', '[', ']'])
+                .trim_start_matches('!')
+                .trim();
+            if !clean.is_empty()
+                && !clean.contains('$')
+                && !clean.contains('@')
+                && !clean.eq_ignore_ascii_case("default")
+                && clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+                && !profiles.iter().any(|p| p.eq_ignore_ascii_case(clean))
+            {
+                profiles.push(clean.to_string());
+            }
+        }
+    };
+
+    let candidates = [
+        project_dir.join("src").join("main").join("resources"),
+        project_dir
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("config"),
+        project_dir.join("config"),
+        project_dir.to_path_buf(),
+    ];
+    for dir in candidates.iter().filter(|d| d.is_dir()) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            for prefix in ["application-", "bootstrap-"] {
+                if let Some(rest) = fname.strip_prefix(prefix) {
+                    for ext in [".yml", ".yaml", ".properties"] {
+                        if let Some(prof) = rest.strip_suffix(ext) {
+                            push_prof(prof);
+                        }
+                    }
+                }
+            }
+            if matches!(
+                fname,
+                "application.yml"
+                    | "application.yaml"
+                    | "bootstrap.yml"
+                    | "bootstrap.yaml"
+                    | "application.properties"
+                    | "bootstrap.properties"
+            ) && let Ok(raw) = fs::read_to_string(&path)
+            {
+                for line in raw.lines() {
+                    let trimmed = strip_inline_comment(line).trim();
+                    if let Some(rest) = trimmed
+                        .strip_prefix("on-profile:")
+                        .or_else(|| trimmed.strip_prefix("spring.config.activate.on-profile="))
+                        .or_else(|| trimmed.strip_prefix("spring.config.activate.on-profile:"))
+                        .or_else(|| trimmed.strip_prefix("spring.profiles.active="))
+                        .or_else(|| trimmed.strip_prefix("active:"))
+                    {
+                        push_prof(rest);
+                    }
+                }
+            }
+            if matches!(fname, "logback-spring.xml" | "logback.xml")
+                && let Ok(raw) = fs::read_to_string(&path)
+            {
+                let mut reader = Reader::from_str(&raw);
+                reader.config_mut().trim_text(true);
+                while let Ok(ev) = reader.read_event() {
+                    match ev {
+                        Event::Start(e) | Event::Empty(e) => {
+                            if e.name().as_ref().eq_ignore_ascii_case("springProfile")
+                                && let Some(name) = attr(&e, "name")
+                            {
+                                push_prof(&name);
+                            }
+                        }
+                        Event::Eof => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    profiles.sort_by_key(|p| p.to_lowercase());
+    profiles
+}
+
 pub fn scan(cfg: &Config, idea_roots: &[PathBuf], rep: &Reporter) -> Vec<Project> {
     let mut roots: Vec<PathBuf> = cfg.effective_roots();
     if !cfg.strict_roots {
@@ -697,6 +847,7 @@ fn default_launch_config(build: BuildTool, main: Option<&str>) -> LaunchConfig {
         vm_options: String::new(),
         program_args: String::new(),
         active_profiles: String::new(),
+        envs: Vec::new(),
         origin: "auto".into(),
     }
 }
@@ -857,12 +1008,20 @@ fn parse_run_xml(path: &Path, out: &mut Vec<LaunchConfig>) {
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
+    let idea_project_root = path.ancestors().find_map(|a| {
+        (a.file_name().and_then(|n| n.to_str()) == Some(".idea"))
+            .then(|| a.parent().map(Path::to_path_buf))
+            .flatten()
+    });
     let mut reader = Reader::from_str(&raw);
     reader.config_mut().trim_text(true);
     let mut in_cfg = false;
     let mut is_build_tool_cfg = false;
     let mut has_boot_goal = false;
     let mut alt_jre_enabled: Option<bool> = None;
+    let mut in_add_param = false;
+    let mut param_name = String::new();
+    let mut param_value = String::new();
     let mut current: Option<LaunchConfig> = None;
 
     let commit = |cfg: Option<LaunchConfig>,
@@ -899,7 +1058,28 @@ fn parse_run_xml(path: &Path, out: &mut Vec<LaunchConfig>) {
                 continue;
             }
             Event::End(x) => {
-                if x.name().as_ref() == "configuration" {
+                if x.name().as_ref() == "param" && in_add_param {
+                    in_add_param = false;
+                    if !param_name.trim().is_empty()
+                        && let Some(c) = current.as_mut()
+                    {
+                        let flag = if param_name.starts_with('-') {
+                            if param_value.is_empty() {
+                                param_name.trim().to_string()
+                            } else {
+                                format!("{}={}", param_name.trim(), param_value.trim())
+                            }
+                        } else {
+                            format!("--{}={}", param_name.trim(), param_value.trim())
+                        };
+                        if !c.program_args.is_empty() {
+                            c.program_args.push(' ');
+                        }
+                        c.program_args.push_str(&flag);
+                    }
+                    param_name.clear();
+                    param_value.clear();
+                } else if x.name().as_ref() == "configuration" {
                     commit(
                         current.take(),
                         is_build_tool_cfg,
@@ -910,6 +1090,7 @@ fn parse_run_xml(path: &Path, out: &mut Vec<LaunchConfig>) {
                     in_cfg = false;
                     is_build_tool_cfg = false;
                     has_boot_goal = false;
+                    in_add_param = false;
                     alt_jre_enabled = None;
                 }
                 continue;
@@ -949,6 +1130,7 @@ fn parse_run_xml(path: &Path, out: &mut Vec<LaunchConfig>) {
                     vm_options: String::new(),
                     program_args: String::new(),
                     active_profiles: String::new(),
+                    envs: Vec::new(),
                     origin: "IDEA run configuration".into(),
                 };
                 if is_empty {
@@ -971,9 +1153,32 @@ fn parse_run_xml(path: &Path, out: &mut Vec<LaunchConfig>) {
             {
                 c.idea_module = Some(name);
             }
+        } else if in_cfg && tag == "env" {
+            if let Some(c) = current.as_mut()
+                && let Some(k) = attr(&e, "name").filter(|s| !s.trim().is_empty())
+            {
+                let v = attr(&e, "value").unwrap_or_default();
+                if let Some(slot) = c.envs.iter_mut().find(|(ek, _)| ek == &k) {
+                    slot.1 = v;
+                } else {
+                    c.envs.push((k, v));
+                }
+            }
+        } else if in_cfg && tag == "param" && !is_empty {
+            in_add_param = true;
+            param_name.clear();
+            param_value.clear();
         } else if in_cfg && tag == "option" {
             let key = attr(&e, "name").unwrap_or_default();
             let val = attr(&e, "value").unwrap_or_default();
+            if in_add_param {
+                match key.as_str() {
+                    "name" => param_name = val,
+                    "value" => param_value = val,
+                    _ => {}
+                }
+                continue;
+            }
             if is_build_tool_cfg && (val.contains("spring-boot:run") || val.contains("bootRun")) {
                 has_boot_goal = true;
             }
@@ -983,8 +1188,21 @@ fn parse_run_xml(path: &Path, out: &mut Vec<LaunchConfig>) {
                         c.main_class = Some(val);
                     }
                     "VM_PARAMETERS" => c.vm_options = val,
-                    "PROGRAM_PARAMETERS" => c.program_args = val,
+                    "PROGRAM_PARAMETERS" => {
+                        if c.program_args.is_empty() {
+                            c.program_args = val;
+                        } else if !val.is_empty() {
+                            c.program_args = format!("{val} {}", c.program_args);
+                        }
+                    }
                     "ACTIVE_PROFILES" => c.active_profiles = val,
+                    "WORKING_DIRECTORY" if !val.trim().is_empty() => {
+                        if let Some(wd) =
+                            resolve_idea_working_dir(&val, idea_project_root.as_deref())
+                        {
+                            c.module_dir = Some(wd);
+                        }
+                    }
                     "ALTERNATIVE_JRE_PATH" if !val.is_empty() => {
                         c.jre_name = Some(val);
                     }
@@ -1012,6 +1230,31 @@ fn attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
         .map(|a| crate::scan::unescape_xml(a.value.as_ref()))
 }
 
+fn resolve_idea_working_dir(raw: &str, project_root: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_start_matches("file://");
+    // Module-relative macros already match `project.path`, which `Runner` uses by default.
+    if trimmed.is_empty()
+        || trimmed == "$MODULE_WORKING_DIR$"
+        || trimmed == "$MODULE_DIR$"
+        || trimmed == "%MODULE_WORKING_DIR%"
+    {
+        return None;
+    }
+    let mut expanded = trimmed.to_string();
+    if let Some(root) = project_root {
+        expanded = expanded.replace("$PROJECT_DIR$", &root.to_string_lossy());
+    } else if expanded.contains("$PROJECT_DIR$") {
+        return None;
+    }
+    let path = crate::scan::expand_idea_macros(&expanded, None);
+    let candidate = if path.is_relative() {
+        project_root?.join(path)
+    } else {
+        path
+    };
+    candidate.is_dir().then_some(candidate)
+}
+
 /// Read up to `max_lines` from the tail of a log file, reading at most the last 2MB.
 pub fn read_file_tail(path: &Path, max_lines: usize) -> std::io::Result<Vec<String>> {
     use std::fs::File;
@@ -1033,7 +1276,7 @@ pub fn read_file_tail(path: &Path, max_lines: usize) -> std::io::Result<Vec<Stri
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
 
-    let text = String::from_utf8_lossy(&buf);
+    let text = crate::runner::decode_console_bytes(&buf);
     let mut lines: Vec<&str> = text.lines().collect();
 
     if seek_pos > 0 && !lines.is_empty() {

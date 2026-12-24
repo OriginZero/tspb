@@ -31,6 +31,11 @@ pub struct Config {
     /// dependencies (`mvn -pl <module> -am -DskipTests -Dspring-boot.repackage.skip=true install`)
     /// before running `spring-boot:run` so edits in sibling modules take effect.
     pub build_reactor_deps: bool,
+    /// Enable low-memory fast-startup JVM flags (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`).
+    /// Can also be toggled live in the TUI with `E` or enabled via `--eco`.
+    pub eco_mode: bool,
+    /// Keep ANSI colour output enabled (`SPRING_OUTPUT_ANSI_ENABLED=ALWAYS`) even over pipes.
+    pub color_output: bool,
 }
 
 impl Default for Config {
@@ -48,6 +53,8 @@ impl Default for Config {
             strict_roots: true,
             launchable_only: true,
             build_reactor_deps: true,
+            eco_mode: false,
+            color_output: true,
         }
     }
 }

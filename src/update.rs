@@ -262,17 +262,55 @@ fn sha256_hex(path: &Path) -> Result<String> {
 }
 
 fn extract(archive: &Path, dest: &Path) -> Result<()> {
-    let status = Command::new("tar")
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(dest)
-        .status()
-        .context("running tar; extract the archive manually if it is unavailable")?;
-    if !status.success() {
-        bail!("tar could not extract {}", archive.display());
+    #[cfg(windows)]
+    {
+        // Prefer Windows' built-in bsdtar over GNU tar in Git Bash (which cannot extract .zip).
+        let sys_tar = std::path::PathBuf::from(r"C:\Windows\System32\tar.exe");
+        let tar_bin = if sys_tar.is_file() {
+            sys_tar.as_os_str()
+        } else {
+            std::ffi::OsStr::new("tar")
+        };
+        if let Ok(status) = Command::new(tar_bin)
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dest)
+            .status()
+            && status.success()
+        {
+            return Ok(());
+        }
+        if archive.extension().is_some_and(|e| e == "zip") {
+            let ps_cmd = format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                archive.display().to_string().replace('\'', "''"),
+                dest.display().to_string().replace('\'', "''")
+            );
+            let status = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                .status()
+                .context("running Expand-Archive fallback")?;
+            if status.success() {
+                return Ok(());
+            }
+        }
+        bail!("could not extract {}", archive.display());
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let status = Command::new("tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dest)
+            .status()
+            .context("running tar; extract the archive manually if it is unavailable")?;
+        if !status.success() {
+            bail!("tar could not extract {}", archive.display());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]

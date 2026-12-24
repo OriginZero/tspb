@@ -1,24 +1,54 @@
 use crate::config::Config as AppConfig;
-use crate::model::{BuildTool, Jdk, LaunchConfig, Maven, Project, RunState};
-use crate::scan::project::{MavenReactor, find_maven_reactor};
+use crate::model::{
+    BuildTool, Jdk, LaunchConfig, LaunchOverride, Maven, Project, RunState, RunningApp,
+};
+use crate::scan::project::{MavenReactor, find_maven_reactor, latest_reactor_source_mtime};
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 pub type LogBuf = Arc<Mutex<VecDeque<String>>>;
+type StopSignal = Arc<(Mutex<bool>, Condvar)>;
+
+static SESSION_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct PollResult {
     pub changed: bool,
     pub pid_updates: Vec<(u32, u32)>,
+    pub newly_failed: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LaunchOptions<'a> {
+    pub override_cfg: Option<&'a LaunchOverride>,
+    pub eco_mode: bool,
+    pub force_build: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub id: String,
+    pub label: String,
+    pub pid: u32,
+    pub project_path: PathBuf,
+    pub started_at: String,
+    pub log_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SessionManifest {
+    #[serde(default)]
+    sessions: Vec<SessionRecord>,
 }
 
 struct PendingStep {
@@ -29,6 +59,10 @@ struct PendingStep {
     jdk_name: String,
     jdk_version: String,
     maven_home: Option<PathBuf>,
+    envs: Vec<(String, String)>,
+    color_output: bool,
+    gradle_jvm_opts: Option<String>,
+    reactor_stamp: Option<((PathBuf, String), SystemTime)>,
 }
 
 pub struct Managed {
@@ -39,8 +73,10 @@ pub struct Managed {
     pub project_path: PathBuf,
     pub started_at: String,
     pub logs: LogBuf,
+    pub log_path: PathBuf,
     started_flag: Arc<AtomicBool>,
     active_readers: Arc<AtomicUsize>,
+    tailer_stop: StopSignal,
     exited_at: Option<Instant>,
     next_step: Option<PendingStep>,
     child: Child,
@@ -53,10 +89,19 @@ impl Managed {
     }
 }
 
-#[derive(Default)]
 pub struct Runner {
     pub managed: HashMap<String, Managed>,
     capacity: usize,
+    dirty: Arc<AtomicBool>,
+    /// Tracks `(reactor_root, module_rel) -> build_start_time` of successful pre-builds
+    /// so unchanged upstream reactor trees skip redundant `mvn install` cycles.
+    reactor_stamps: HashMap<(PathBuf, String), SystemTime>,
+}
+
+impl Default for Runner {
+    fn default() -> Self {
+        Self::new(2000)
+    }
 }
 
 impl Runner {
@@ -64,9 +109,18 @@ impl Runner {
         Self {
             managed: HashMap::new(),
             capacity,
+            dirty: Arc::new(AtomicBool::new(false)),
+            reactor_stamps: HashMap::new(),
         }
     }
 
+    /// Returns true (and clears the flag) if any background reader or state transition
+    /// modified log buffers since the last check.
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
     pub fn launch(
         &mut self,
         project: &Project,
@@ -75,19 +129,50 @@ impl Runner {
         maven: Option<&Maven>,
         app_cfg: &AppConfig,
     ) -> Result<String> {
+        self.launch_with_options(
+            project,
+            cfg,
+            jdk,
+            maven,
+            app_cfg,
+            LaunchOptions {
+                override_cfg: None,
+                eco_mode: app_cfg.eco_mode,
+                force_build: false,
+            },
+        )
+    }
+
+    pub fn launch_with_options(
+        &mut self,
+        project: &Project,
+        cfg: &LaunchConfig,
+        jdk: &Jdk,
+        maven: Option<&Maven>,
+        app_cfg: &AppConfig,
+        opts: LaunchOptions<'_>,
+    ) -> Result<String> {
         let id = format!("{}::{}", project.path.display(), cfg.name);
         if let Some(m) = self.managed.get(&id) {
             if m.state == RunState::Running || m.state == RunState::Starting {
                 anyhow::bail!("already running: {}", m.label);
             }
-            self.managed.remove(&id);
+            if let Some(old) = self.managed.remove(&id) {
+                signal_tailer_stop(&old.tailer_stop);
+                let _ = std::fs::remove_file(&old.log_path);
+            }
         }
 
         let cwd = cfg
             .module_dir
             .clone()
+            .filter(|d| d.is_dir())
             .unwrap_or_else(|| project.path.clone());
-        let (mut run_program, run_args) = build_invocation(project, cfg, maven, app_cfg);
+        let inv = build_invocation_with_options(project, cfg, maven, app_cfg, &opts);
+        let mut run_program = inv.program;
+        let run_args = inv.args;
+        let gradle_jvm_opts = inv.gradle_jvm_opts;
+
         let reactor = (project.build == BuildTool::Maven && app_cfg.build_reactor_deps)
             .then(|| find_maven_reactor(&cwd))
             .flatten();
@@ -96,12 +181,29 @@ impl Runner {
         let started_flag = Arc::new(AtomicBool::new(false));
         let active_readers = Arc::new(AtomicUsize::new(0));
         let maven_home = maven.map(|m| m.home.clone());
+        let log_path = allocate_session_log_path(&project.name)?;
 
-        let (child, next_step) = if let Some(reactor) = reactor {
+        // Smart pre-build skip: if this reactor module was already built in this session
+        // and no pom.xml or source/resource file in the reactor tree changed since then,
+        // skip the redundant `mvn install` step unless `force_build` was requested.
+        let mut skip_reactor = false;
+        if let Some(ref r) = reactor
+            && !opts.force_build
+        {
+            let key = (r.root.clone(), r.module_rel.clone());
+            if let Some(&built_at) = self.reactor_stamps.get(&key)
+                && latest_reactor_source_mtime(&r.root).is_some_and(|latest| latest <= built_at)
+            {
+                skip_reactor = true;
+            }
+        }
+
+        let (child, tailer_stop, next_step) = if let Some(ref reactor) = reactor
+            && !skip_reactor
+        {
+            let build_started_at = SystemTime::now();
             let (build_program, build_args) =
-                build_reactor_invocation(&reactor, &run_program, maven, app_cfg);
-            // If Step 2 only had a bare `mvn` fallback while the reactor root ships a wrapper,
-            // reuse the same wrapper for Step 2 as well.
+                build_reactor_invocation(reactor, &run_program, maven, app_cfg);
             if maven.is_none() && run_program.components().count() == 1 {
                 run_program = build_program.clone();
             }
@@ -112,11 +214,13 @@ impl Runner {
                     "[pre-build] compiling reactor dependencies for {}",
                     reactor.module_rel
                 ),
+                &self.dirty,
             );
             push_line(
                 &logs,
                 self.capacity,
                 format!("$ {} {}", build_program.display(), build_args.join(" ")),
+                &self.dirty,
             );
             push_line(
                 &logs,
@@ -127,21 +231,28 @@ impl Runner {
                     jdk.version,
                     reactor.root.display()
                 ),
+                &self.dirty,
             );
-            let child = spawn_process(
+            let (child, stop_sig) = spawn_process(
                 &SpawnTarget {
                     program: &build_program,
                     args: &build_args,
                     cwd: &reactor.root,
                     jdk_home: &jdk.home,
                     maven_home: maven_home.as_deref(),
+                    envs: &cfg.envs,
+                    color_output: app_cfg.color_output,
+                    gradle_jvm_opts: None,
+                    log_path: &log_path,
                 },
                 &logs,
                 &started_flag,
                 &active_readers,
+                &self.dirty,
                 self.capacity,
                 false,
             )?;
+            let stamp_key = (reactor.root.clone(), reactor.module_rel.clone());
             let next = PendingStep {
                 program: run_program,
                 args: run_args,
@@ -150,13 +261,34 @@ impl Runner {
                 jdk_name: jdk.name.clone(),
                 jdk_version: jdk.version.clone(),
                 maven_home,
+                envs: cfg.envs.clone(),
+                color_output: app_cfg.color_output,
+                gradle_jvm_opts,
+                reactor_stamp: Some((stamp_key, build_started_at)),
             };
-            (child, Some(next))
+            (child, stop_sig, Some(next))
         } else {
+            if skip_reactor {
+                if let Some(ref r) = reactor {
+                    let (build_program, _) =
+                        build_reactor_invocation(r, &run_program, maven, app_cfg);
+                    if maven.is_none() && run_program.components().count() == 1 {
+                        run_program = build_program;
+                    }
+                }
+                push_line(
+                    &logs,
+                    self.capacity,
+                    "[pre-build skipped] reactor sources unchanged since last build (press B to force)"
+                        .into(),
+                    &self.dirty,
+                );
+            }
             push_line(
                 &logs,
                 self.capacity,
                 format!("$ {} {}", run_program.display(), run_args.join(" ")),
+                &self.dirty,
             );
             push_line(
                 &logs,
@@ -167,26 +299,33 @@ impl Runner {
                     jdk.version,
                     cwd.display()
                 ),
+                &self.dirty,
             );
-            let child = spawn_process(
+            let (child, stop_sig) = spawn_process(
                 &SpawnTarget {
                     program: &run_program,
                     args: &run_args,
                     cwd: &cwd,
                     jdk_home: &jdk.home,
                     maven_home: maven_home.as_deref(),
+                    envs: &cfg.envs,
+                    color_output: app_cfg.color_output,
+                    gradle_jvm_opts: gradle_jvm_opts.as_deref(),
+                    log_path: &log_path,
                 },
                 &logs,
                 &started_flag,
                 &active_readers,
+                &self.dirty,
                 self.capacity,
                 true,
             )?;
-            (child, None)
+            (child, stop_sig, None)
         };
 
         let pid = child.id();
         let label = format!("{} / {}", project.name, cfg.name);
+        self.dirty.store(true, Ordering::Release);
         self.managed.insert(
             id.clone(),
             Managed {
@@ -197,8 +336,10 @@ impl Runner {
                 project_path: project.path.clone(),
                 started_at: chrono::Local::now().format("%H:%M:%S").to_string(),
                 logs,
+                log_path,
                 started_flag,
                 active_readers,
+                tailer_stop,
                 exited_at: None,
                 next_step,
                 child,
@@ -216,8 +357,14 @@ impl Runner {
                 continue;
             }
             if let Ok(Some(status)) = m.child.try_wait() {
-                // Allow stdout/stderr reader threads a brief window to flush final
-                // lines before transitioning to the next stage or marking exited.
+                signal_tailer_stop(&m.tailer_stop);
+                // Give the woken file tailer a brief spin to drain final bytes on this tick.
+                let wait_start = Instant::now();
+                while m.active_readers.load(Ordering::Acquire) > 0
+                    && wait_start.elapsed() < Duration::from_millis(60)
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
                 let exited_at = *m.exited_at.get_or_insert_with(Instant::now);
                 let readers_done = m.active_readers.load(Ordering::Acquire) == 0;
                 if !readers_done && exited_at.elapsed() < Duration::from_millis(300) {
@@ -227,22 +374,30 @@ impl Runner {
                     if !status.success() {
                         m.state = RunState::Failed;
                         res.changed = true;
+                        res.newly_failed.push(m.id.clone());
                         push_line(
                             &m.logs,
                             self.capacity,
                             format!("[pre-build failed: {status}]"),
+                            &self.dirty,
                         );
+                        let _ = std::fs::remove_file(&m.log_path);
                         continue;
+                    }
+                    if let Some((key, stamp)) = step.reactor_stamp {
+                        self.reactor_stamps.insert(key, stamp);
                     }
                     push_line(
                         &m.logs,
                         self.capacity,
                         "[pre-build succeeded] starting application...".into(),
+                        &self.dirty,
                     );
                     push_line(
                         &m.logs,
                         self.capacity,
                         format!("$ {} {}", step.program.display(), step.args.join(" ")),
+                        &self.dirty,
                     );
                     push_line(
                         &m.logs,
@@ -253,6 +408,7 @@ impl Runner {
                             step.jdk_version,
                             step.cwd.display()
                         ),
+                        &self.dirty,
                     );
                     m.started_flag.store(false, Ordering::Relaxed);
                     match spawn_process(
@@ -262,18 +418,24 @@ impl Runner {
                             cwd: &step.cwd,
                             jdk_home: &step.jdk_home,
                             maven_home: step.maven_home.as_deref(),
+                            envs: &step.envs,
+                            color_output: step.color_output,
+                            gradle_jvm_opts: step.gradle_jvm_opts.as_deref(),
+                            log_path: &m.log_path,
                         },
                         &m.logs,
                         &m.started_flag,
                         &m.active_readers,
+                        &self.dirty,
                         self.capacity,
                         true,
                     ) {
-                        Ok(child) => {
+                        Ok((child, stop_sig)) => {
                             let old_pid = m.pid;
                             let new_pid = child.id();
                             m.pid = new_pid;
                             m.child = child;
+                            m.tailer_stop = stop_sig;
                             m.exited_at = None;
                             res.changed = true;
                             if old_pid != new_pid {
@@ -283,22 +445,32 @@ impl Runner {
                         Err(e) => {
                             m.state = RunState::Failed;
                             res.changed = true;
-                            push_line(&m.logs, self.capacity, format!("[launch failed: {e:#}]"));
+                            res.newly_failed.push(m.id.clone());
+                            push_line(
+                                &m.logs,
+                                self.capacity,
+                                format!("[launch failed: {e:#}]"),
+                                &self.dirty,
+                            );
+                            let _ = std::fs::remove_file(&m.log_path);
                         }
                     }
                     continue;
                 }
-                m.state = if status.success() {
-                    RunState::Exited
+                if status.success() {
+                    m.state = RunState::Exited;
                 } else {
-                    RunState::Failed
-                };
+                    m.state = RunState::Failed;
+                    res.newly_failed.push(m.id.clone());
+                }
                 res.changed = true;
                 push_line(
                     &m.logs,
                     self.capacity,
                     format!("[process exited: {status}]"),
+                    &self.dirty,
                 );
+                let _ = std::fs::remove_file(&m.log_path);
                 continue;
             }
             if m.next_step.is_none()
@@ -307,6 +479,7 @@ impl Runner {
             {
                 m.state = RunState::Running;
                 res.changed = true;
+                self.dirty.store(true, Ordering::Release);
             }
         }
         res
@@ -316,25 +489,61 @@ impl Runner {
         let Some(mut m) = self.managed.remove(id) else {
             anyhow::bail!("no managed process: {id}");
         };
-        // Already gone: taskkill rejects a dead pid, and "stop failed" would be
-        // a lie for a process that exited on its own.
         if matches!(m.child.try_wait(), Ok(Some(_))) {
+            signal_tailer_stop(&m.tailer_stop);
+            let _ = std::fs::remove_file(&m.log_path);
+            self.dirty.store(true, Ordering::Release);
             return Ok(());
         }
-        push_line(&m.logs, self.capacity, "[stop requested]".into());
-        kill_tree(m.pid)?;
-        let _ = m.child.wait();
-        Ok(())
+        push_line(
+            &m.logs,
+            self.capacity,
+            "[stop requested]".into(),
+            &self.dirty,
+        );
+        let kill_res = stop_child_gracefully(&mut m.child, m.pid);
+        signal_tailer_stop(&m.tailer_stop);
+        let _ = std::fs::remove_file(&m.log_path);
+        remove_session_record_by_pid(&default_manifest_path(), m.pid);
+        self.dirty.store(true, Ordering::Release);
+        kill_res
     }
 
-    /// Stop a process that was started outside this TUI (e.g. from IDEA).
+    /// Stop a process that was started outside this TUI (e.g. from IDEA or detached).
     pub fn stop_external(pid: u32) -> Result<()> {
-        kill_tree(pid)
+        let res = kill_tree_graceful_pid(pid);
+        remove_session_record_by_pid(&default_manifest_path(), pid);
+        res
     }
 
-    /// Leave processes running when the TUI detaches. Reader threads keep the
-    /// stdout/stderr pipes alive, so dropping `Child` does not break the subprocess.
+    /// Leave processes running when the TUI detaches. Because child stdout/stderr
+    /// write directly to session log files on disk (never anonymous pipes),
+    /// exiting `tspb` never breaks the subprocess output stream, and the next
+    /// `tspb` invocation re-attaches live logs from `sessions.toml`.
     pub fn detach_all(&mut self) {
+        self.detach_all_to(&default_manifest_path());
+    }
+
+    pub fn detach_all_to(&mut self, manifest_path: &Path) {
+        let mut live_records = Vec::new();
+        for m in self.managed.values() {
+            signal_tailer_stop(&m.tailer_stop);
+            if matches!(m.state, RunState::Starting | RunState::Running) && m.log_path.is_file() {
+                live_records.push(SessionRecord {
+                    id: m.id.clone(),
+                    label: m.label.clone(),
+                    pid: m.pid,
+                    project_path: m.project_path.clone(),
+                    started_at: m.started_at.clone(),
+                    log_path: m.log_path.clone(),
+                });
+            } else {
+                let _ = std::fs::remove_file(&m.log_path);
+            }
+        }
+        if !live_records.is_empty() {
+            persist_detached_records(manifest_path, live_records);
+        }
         self.managed.clear();
     }
 
@@ -375,6 +584,7 @@ impl Runner {
             && let Ok(mut guard) = m.logs.lock()
         {
             guard.clear();
+            self.dirty.store(true, Ordering::Release);
         }
     }
 
@@ -387,18 +597,47 @@ impl Runner {
                 guard.pop_front();
             }
             guard.push_back(String::new());
+            self.dirty.store(true, Ordering::Release);
         }
     }
 }
 
+pub(crate) struct BuiltInvocation {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub gradle_jvm_opts: Option<String>,
+}
+
+#[cfg(test)]
 pub(crate) fn build_invocation(
     project: &Project,
     cfg: &LaunchConfig,
     maven: Option<&Maven>,
     app_cfg: &AppConfig,
 ) -> (PathBuf, Vec<String>) {
+    let built = build_invocation_with_options(
+        project,
+        cfg,
+        maven,
+        app_cfg,
+        &LaunchOptions {
+            override_cfg: None,
+            eco_mode: app_cfg.eco_mode,
+            force_build: false,
+        },
+    );
+    (built.program, built.args)
+}
+
+pub(crate) fn build_invocation_with_options(
+    project: &Project,
+    cfg: &LaunchConfig,
+    maven: Option<&Maven>,
+    app_cfg: &AppConfig,
+    opts: &LaunchOptions<'_>,
+) -> BuiltInvocation {
     let program = match project.build {
-        crate::model::BuildTool::Gradle => {
+        BuildTool::Gradle => {
             if project.has_wrapper {
                 if cfg!(windows) {
                     project.path.join("gradlew.bat")
@@ -411,7 +650,7 @@ pub(crate) fn build_invocation(
                 PathBuf::from("gradle")
             }
         }
-        crate::model::BuildTool::Maven => {
+        BuildTool::Maven => {
             let use_wrapper = project.has_wrapper && cfg.origin == "auto";
             if use_wrapper {
                 if cfg!(windows) {
@@ -435,37 +674,101 @@ pub(crate) fn build_invocation(
         }
     };
 
+    let ov = opts.override_cfg;
+    let profiles = ov
+        .map(|o| o.profiles.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.active_profiles.trim());
+
+    let mut vm_tokens: Vec<String> = Vec::new();
+    if !cfg.vm_options.trim().is_empty() {
+        vm_tokens.push(cfg.vm_options.trim().to_string());
+    }
+    if let Some(o) = ov
+        && !o.vm_options.trim().is_empty()
+    {
+        vm_tokens.push(o.vm_options.trim().to_string());
+    }
+    if opts.eco_mode || app_cfg.eco_mode {
+        let joined_vm = vm_tokens.join(" ");
+        if !joined_vm.contains("-Xmx") && !joined_vm.contains("MaxRAMPercentage") {
+            vm_tokens.push("-Xms64m -Xmx256m".into());
+        }
+        if !joined_vm.contains("TieredStopAtLevel") {
+            vm_tokens.push("-XX:TieredStopAtLevel=1".into());
+        }
+        if !joined_vm.contains("MaxMetaspaceSize") {
+            vm_tokens.push("-XX:MaxMetaspaceSize=192m".into());
+        }
+        if !joined_vm.contains("spring.jmx.enabled") {
+            vm_tokens.push("-Dspring.jmx.enabled=false".into());
+        }
+    }
+    let effective_vm = vm_tokens.join(" ");
+
+    let mut arg_tokens: Vec<String> = Vec::new();
+    if !cfg.program_args.trim().is_empty() {
+        arg_tokens.push(cfg.program_args.trim().to_string());
+    }
+    if let Some(o) = ov {
+        if let Some(port) = o.port {
+            arg_tokens.push(format!("--server.port={port}"));
+        }
+        if !o.extra_args.trim().is_empty() {
+            arg_tokens.push(o.extra_args.trim().to_string());
+        }
+    }
+    let effective_program_args = arg_tokens.join(" ");
+
     let mut args: Vec<String> = Vec::new();
+    let mut gradle_jvm_opts = None;
+
     match project.build {
-        crate::model::BuildTool::Maven => {
+        BuildTool::Maven => {
             args.push("spring-boot:run".into());
-            if cfg.origin != "auto" {
-                if let Some(main) = &cfg.main_class {
-                    args.push(format!("-Dspring-boot.run.main-class={main}"));
-                }
-                if !cfg.active_profiles.is_empty() {
-                    args.push(format!(
-                        "-Dspring-boot.run.profiles={}",
-                        cfg.active_profiles
-                    ));
-                }
-                if !cfg.vm_options.is_empty() {
-                    args.push(format!("-Dspring-boot.run.jvmArguments={}", cfg.vm_options));
-                }
-                if !cfg.program_args.is_empty() {
-                    args.push(format!("-Dspring-boot.run.arguments={}", cfg.program_args));
-                }
+            if cfg.origin != "auto"
+                && let Some(main) = &cfg.main_class
+            {
+                args.push(format!("-Dspring-boot.run.main-class={main}"));
+            }
+            if !profiles.is_empty() {
+                args.push(format!("-Dspring-boot.run.profiles={profiles}"));
+            }
+            if !effective_vm.is_empty() {
+                args.push(format!("-Dspring-boot.run.jvmArguments={effective_vm}"));
+            }
+            if !effective_program_args.is_empty() {
+                args.push(format!(
+                    "-Dspring-boot.run.arguments={effective_program_args}"
+                ));
             }
         }
-        crate::model::BuildTool::Gradle => {
+        BuildTool::Gradle => {
             args.push("bootRun".into());
             if let Some(main) = &cfg.main_class {
                 args.push(format!("-PmainClass={main}"));
             }
+            let mut gradle_boot_args = Vec::new();
+            if !profiles.is_empty() {
+                gradle_boot_args.push(format!("--spring.profiles.active={profiles}"));
+            }
+            if !effective_program_args.is_empty() {
+                gradle_boot_args.push(effective_program_args);
+            }
+            if !gradle_boot_args.is_empty() {
+                args.push(format!("--args={}", gradle_boot_args.join(" ")));
+            }
+            if !effective_vm.is_empty() {
+                gradle_jvm_opts = Some(effective_vm);
+            }
         }
     }
     args.extend(app_cfg.extra_args.iter().cloned());
-    (program, args)
+    BuiltInvocation {
+        program,
+        args,
+        gradle_jvm_opts,
+    }
 }
 
 struct SpawnTarget<'a> {
@@ -474,6 +777,10 @@ struct SpawnTarget<'a> {
     cwd: &'a Path,
     jdk_home: &'a Path,
     maven_home: Option<&'a Path>,
+    envs: &'a [(String, String)],
+    color_output: bool,
+    gradle_jvm_opts: Option<&'a str>,
+    log_path: &'a Path,
 }
 
 fn spawn_process(
@@ -481,9 +788,25 @@ fn spawn_process(
     logs: &LogBuf,
     started_flag: &Arc<AtomicBool>,
     active_readers: &Arc<AtomicUsize>,
+    dirty: &Arc<AtomicBool>,
     capacity: usize,
     detect_started: bool,
-) -> Result<Child> {
+) -> Result<(Child, StopSignal)> {
+    let start_offset = std::fs::metadata(target.log_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let out_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(target.log_path)
+        .with_context(|| format!("opening session log {}", target.log_path.display()))?;
+    let err_file = out_file
+        .try_clone()
+        .context("cloning session log descriptor")?;
+    let mut reader_file = std::fs::File::open(target.log_path)
+        .with_context(|| format!("opening session log reader {}", target.log_path.display()))?;
+    let _ = reader_file.seek(SeekFrom::Start(start_offset));
+
     let mut command = wrap_command(target.program, target.cwd);
     command
         .args(target.args)
@@ -493,15 +816,31 @@ fn spawn_process(
         .env_remove("JAVA_TOOL_OPTIONS")
         .env_remove("_JAVA_OPTIONS")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
     if let Some(m) = target.maven_home {
         command.env("MAVEN_HOME", m).env("M2_HOME", m);
+    }
+    if target.color_output
+        && !target
+            .envs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("SPRING_OUTPUT_ANSI_ENABLED"))
+    {
+        command.env("SPRING_OUTPUT_ANSI_ENABLED", "ALWAYS");
+    }
+    if let Some(jvm_opts) = target.gradle_jvm_opts {
+        command.env("JDK_JAVA_OPTIONS", jvm_opts);
+    }
+    for (k, v) in target.envs {
+        if !k.trim().is_empty() {
+            command.env(k, v);
+        }
     }
     #[cfg(unix)]
     command.process_group(0);
 
-    let mut child = command.spawn().with_context(|| {
+    let child = command.spawn().with_context(|| {
         format!(
             "failed to launch {} {}",
             target.program.display(),
@@ -509,32 +848,347 @@ fn spawn_process(
         )
     })?;
 
-    if let Some(out) = child.stdout.take() {
-        active_readers.fetch_add(1, Ordering::AcqRel);
-        spawn_reader(
-            out,
-            logs.clone(),
-            started_flag.clone(),
-            active_readers.clone(),
-            capacity,
-            false,
-            detect_started,
-        );
-    }
-    if let Some(err) = child.stderr.take() {
-        active_readers.fetch_add(1, Ordering::AcqRel);
-        spawn_reader(
-            err,
-            logs.clone(),
-            started_flag.clone(),
-            active_readers.clone(),
-            capacity,
-            true,
-            detect_started,
-        );
-    }
-    Ok(child)
+    let stop_sig: StopSignal = Arc::new((Mutex::new(false), Condvar::new()));
+    active_readers.fetch_add(1, Ordering::AcqRel);
+    spawn_file_tailer(
+        reader_file,
+        logs.clone(),
+        started_flag.clone(),
+        active_readers.clone(),
+        stop_sig.clone(),
+        dirty.clone(),
+        capacity,
+        detect_started,
+    );
+    Ok((child, stop_sig))
 }
+
+fn signal_tailer_stop(sig: &StopSignal) {
+    let mut guard = match sig.0.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = true;
+    sig.1.notify_all();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_file_tailer(
+    mut file: std::fs::File,
+    buf: LogBuf,
+    started: Arc<AtomicBool>,
+    active_readers: Arc<AtomicUsize>,
+    stop_signal: StopSignal,
+    dirty: Arc<AtomicBool>,
+    cap: usize,
+    detect_started: bool,
+) {
+    std::thread::spawn(move || {
+        let _guard = ReaderGuard(active_readers);
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            loop {
+                match file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        pending.extend_from_slice(&chunk[..n]);
+                        drain_pending_lines(
+                            &mut pending,
+                            false,
+                            &buf,
+                            &started,
+                            &dirty,
+                            cap,
+                            detect_started,
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let guard = match stop_signal.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if *guard {
+                drop(guard);
+                while let Ok(n) = file.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    pending.extend_from_slice(&chunk[..n]);
+                }
+                drain_pending_lines(
+                    &mut pending,
+                    true,
+                    &buf,
+                    &started,
+                    &dirty,
+                    cap,
+                    detect_started,
+                );
+                break;
+            }
+            let _ = stop_signal.1.wait_timeout(guard, Duration::from_millis(20));
+        }
+    });
+}
+
+fn drain_pending_lines(
+    pending: &mut Vec<u8>,
+    flush_tail: bool,
+    buf: &LogBuf,
+    started: &Arc<AtomicBool>,
+    dirty: &Arc<AtomicBool>,
+    cap: usize,
+    detect_started: bool,
+) {
+    while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+        ingest_raw_line(
+            &line_bytes[..line_bytes.len() - 1],
+            buf,
+            started,
+            dirty,
+            cap,
+            detect_started,
+        );
+    }
+    if flush_tail && !pending.is_empty() {
+        let tail: Vec<u8> = std::mem::take(pending);
+        ingest_raw_line(&tail, buf, started, dirty, cap, detect_started);
+    }
+}
+
+fn ingest_raw_line(
+    bytes: &[u8],
+    buf: &LogBuf,
+    started: &Arc<AtomicBool>,
+    dirty: &Arc<AtomicBool>,
+    cap: usize,
+    detect_started: bool,
+) {
+    let trimmed = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let raw = decode_console_bytes(trimmed);
+    let plain = plain_text(&raw);
+    if plain.trim().is_empty() {
+        return;
+    }
+    if detect_started {
+        let lower = plain.to_lowercase();
+        if (lower.contains("started ") && (lower.contains("seconds") || lower.contains(" in ")))
+            || lower.contains("tomcat started on port")
+            || lower.contains("netty started")
+        {
+            started.store(true, Ordering::Relaxed);
+        }
+    }
+    push_line(buf, cap, raw, dirty);
+}
+
+/// Decode console or log bytes as UTF-8, falling back on Windows to GB18030 / system
+/// ANSI code page so Chinese Windows Maven/javac/cmd output never turns into ``.
+pub(crate) fn decode_console_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        const CP_GB18030: u32 = 54936;
+        const CP_ACP: u32 = 0;
+        const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+        for (cp, flags) in [(CP_GB18030, MB_ERR_INVALID_CHARS), (CP_ACP, 0)] {
+            if let Some(decoded) = decode_win32_codepage(bytes, cp, flags) {
+                return decoded;
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn decode_win32_codepage(bytes: &[u8], code_page: u32, flags: u32) -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            flags,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            flags,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
+}
+
+// ------------------------------------------------ detached session persistence
+
+pub fn session_dir() -> PathBuf {
+    std::env::temp_dir().join("tspb-sessions")
+}
+
+pub fn default_manifest_path() -> PathBuf {
+    session_dir().join("sessions.toml")
+}
+
+fn allocate_session_log_path(project_name: &str) -> Result<PathBuf> {
+    let dir = session_dir();
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("creating session directory {}", dir.display()))?;
+    let slug: String = project_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "tspb-{}-{}-{}.log",
+        std::process::id(),
+        seq,
+        if slug.is_empty() { "app" } else { &slug }
+    ));
+    std::fs::File::create(&path)
+        .with_context(|| format!("creating session log {}", path.display()))?;
+    Ok(path)
+}
+
+fn read_manifest(manifest_path: &Path) -> SessionManifest {
+    std::fs::read_to_string(manifest_path)
+        .ok()
+        .and_then(|raw| toml::from_str::<SessionManifest>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_manifest(manifest_path: &Path, manifest: &SessionManifest) {
+    if let Some(parent) = manifest_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if manifest.sessions.is_empty() {
+        let _ = std::fs::remove_file(manifest_path);
+        return;
+    }
+    if let Ok(serialized) = toml::to_string_pretty(manifest) {
+        let tmp = manifest_path.with_extension("toml.tmp");
+        if std::fs::write(&tmp, serialized).is_ok() {
+            let _ = std::fs::rename(&tmp, manifest_path);
+        }
+    }
+}
+
+fn persist_detached_records(manifest_path: &Path, records: Vec<SessionRecord>) {
+    let mut manifest = read_manifest(manifest_path);
+    for rec in records {
+        manifest
+            .sessions
+            .retain(|old| old.id != rec.id && old.pid != rec.pid);
+        manifest.sessions.push(rec);
+    }
+    write_manifest(manifest_path, &manifest);
+}
+
+fn remove_session_record_by_pid(manifest_path: &Path, pid: u32) {
+    if !manifest_path.is_file() {
+        return;
+    }
+    let mut manifest = read_manifest(manifest_path);
+    let before = manifest.sessions.len();
+    manifest.sessions.retain(|s| {
+        let matches = s.pid == pid;
+        if matches {
+            let _ = std::fs::remove_file(&s.log_path);
+        }
+        !matches
+    });
+    if manifest.sessions.len() != before {
+        write_manifest(manifest_path, &manifest);
+    }
+}
+
+/// Load detached sessions from `manifest_path`, prune entries whose OS processes are
+/// no longer running (removing their stale log files), and return live records.
+pub fn load_live_detached_sessions(
+    manifest_path: &Path,
+    running: &[RunningApp],
+) -> Vec<SessionRecord> {
+    if !manifest_path.is_file() {
+        return Vec::new();
+    }
+    let manifest = read_manifest(manifest_path);
+    let mut live = Vec::new();
+    let mut changed = false;
+
+    for rec in manifest.sessions {
+        let still_alive =
+            rec.log_path.is_file() && running.iter().any(|a| session_matches_running_app(&rec, a));
+        if still_alive {
+            live.push(rec);
+        } else {
+            changed = true;
+            let _ = std::fs::remove_file(&rec.log_path);
+        }
+    }
+    if changed {
+        write_manifest(
+            manifest_path,
+            &SessionManifest {
+                sessions: live.clone(),
+            },
+        );
+    }
+    live
+}
+
+pub fn session_matches_running_app(rec: &SessionRecord, app: &RunningApp) -> bool {
+    if app.pid == rec.pid || app.ancestor_pids.contains(&rec.pid) {
+        return true;
+    }
+    app.work_dir
+        .as_deref()
+        .is_some_and(|wd| wd == rec.project_path.as_path())
+}
+
+// ------------------------------------------------ Maven reactor pre-build
 
 /// Build the pre-launch Maven reactor invocation that compiles and installs
 /// upstream dependencies of the target module without repackaging fat jars.
@@ -684,13 +1338,14 @@ fn prepend_path(bin: &Path) -> String {
     format!("{}{sep}{old}", bin.display())
 }
 
-fn push_line(buf: &LogBuf, cap: usize, line: String) {
+fn push_line(buf: &LogBuf, cap: usize, line: String, dirty: &Arc<AtomicBool>) {
     if let Ok(mut guard) = buf.lock() {
         while guard.len() >= cap.max(1) {
             guard.pop_front();
         }
         let stamp = chrono::Local::now().format("%H:%M:%S");
         guard.push_back(format!("[{stamp}] {line}"));
+        dirty.store(true, Ordering::Release);
     }
 }
 
@@ -702,61 +1357,104 @@ impl Drop for ReaderGuard {
     }
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
-    reader: R,
-    buf: LogBuf,
-    started: Arc<AtomicBool>,
-    active_readers: Arc<AtomicUsize>,
-    cap: usize,
-    is_err: bool,
-    detect_started: bool,
-) {
-    std::thread::spawn(move || {
-        let _guard = ReaderGuard(active_readers);
-        for line in BufReader::new(reader).split(b'\n') {
-            let Ok(bytes) = line else { break };
-            // The buffer keeps the escape sequences: the pane turns SGR codes
-            // into styles (ansi-to-tui) and flattens them only where plain text
-            // is required, e.g. the clipboard or --launch diagnosis.
-            let raw = String::from_utf8_lossy(&bytes)
-                .trim_end_matches('\r')
-                .to_string();
-            let plain = plain_text(&raw);
-            if plain.trim().is_empty() {
-                continue;
-            }
-            let text = if is_err && !plain.starts_with('[') {
-                format!("! {raw}")
-            } else {
-                raw
-            };
-            if detect_started {
-                let lower = plain.to_lowercase();
-                if lower.contains("started ")
-                    && (lower.contains("seconds") || lower.contains(" in "))
-                    || lower.contains("tomcat started on port")
-                    || lower.contains("netty started")
-                {
-                    started.store(true, Ordering::Relaxed);
-                }
-            }
-            push_line(&buf, cap, text);
-        }
-    });
-}
-
-/// Kill the whole process tree. `mvn.cmd` forks a java child, so killing only the
-/// shell wrapper would leave the Spring Boot app alive.
-fn kill_tree(pid: u32) -> Result<()> {
+/// Two-phase graceful stop for a managed `Child`: request graceful termination first
+/// so Spring Boot `@PreDestroy` and Nacos/Eureka deregistration hooks can run, then
+/// escalate to force-kill if the process tree does not exit within the grace window,
+/// never blocking indefinitely on a hung shutdown hook.
+fn stop_child_gracefully(child: &mut Child, pid: u32) -> Result<()> {
     #[cfg(windows)]
     {
-        let status = Command::new("taskkill")
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let graceful = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if graceful.is_ok_and(|s| s.success()) {
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Ok(());
+        }
+        let force = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .context("running taskkill")?;
-        if !status.success() {
+        if !force.success() && !matches!(child.try_wait(), Ok(Some(_))) {
+            anyhow::bail!("taskkill failed for pid {pid}");
+        }
+        let _ = child.wait();
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        let out = Command::new("kill")
+            .args(["-TERM", "--", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .context("sending SIGTERM to process group")?;
+        if !out.status.success() && !matches!(child.try_wait(), Ok(Some(_))) {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let err = err.trim();
+            if err.is_empty() {
+                anyhow::bail!("kill failed for process group {pid}");
+            }
+            anyhow::bail!("kill failed for process group {pid}: {err}");
+        }
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.wait();
+        Ok(())
+    }
+}
+
+fn kill_tree_graceful_pid(pid: u32) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let graceful_ok = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if graceful_ok {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let status = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("running taskkill")?;
+        if !status.success() && !graceful_ok {
             anyhow::bail!("taskkill failed for pid {pid}");
         }
     }
@@ -767,17 +1465,96 @@ fn kill_tree(pid: u32) -> Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
-            .context("sending SIGTERM to process group")?;
+            .or_else(|_| {
+                Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+            })
+            .context("sending SIGTERM")?;
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let err = err.trim();
-            if err.is_empty() {
-                anyhow::bail!("kill failed for process group {pid}");
+            // Process may be an external JVM that is not a process-group leader; try plain PID.
+            let plain = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .context("sending SIGTERM to pid")?;
+            if !plain.status.success() {
+                let err = String::from_utf8_lossy(&plain.stderr);
+                let err = err.trim();
+                if err.is_empty() {
+                    anyhow::bail!("kill failed for pid {pid}");
+                }
+                anyhow::bail!("kill failed for pid {pid}: {err}");
             }
-            anyhow::bail!("kill failed for process group {pid}: {err}");
         }
     }
     Ok(())
+}
+
+/// Detect a TCP port bind conflict (`Port 8080 was already in use`, `BindException`,
+/// `Address already in use`) from recent failure log lines.
+pub(crate) fn extract_conflict_port(logs: &[String]) -> Option<u16> {
+    for raw in logs.iter().rev().take(120) {
+        let line = plain_text(raw);
+        let lower = line.to_lowercase();
+        // Spring Boot FailureAnalyzer: "Web server failed to start. Port 8080 was already in use."
+        // or "Identify and stop the process that's listening on port 8080"
+        if (lower.contains("already in use")
+            || lower.contains("bindexception")
+            || lower.contains("listening on port ")
+            || lower.contains("failed to bind"))
+            && let Some(p) = parse_port_after_keyword(&lower, "port ")
+                .or_else(|| parse_port_after_keyword(&lower, "port:"))
+                .or_else(|| parse_port_after_colon(&lower))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn parse_port_after_keyword(lower: &str, kw: &str) -> Option<u16> {
+    let mut rest = lower;
+    while let Some(idx) = rest.find(kw) {
+        let after = rest[idx + kw.len()..].trim_start();
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(port) = digits.parse::<u16>()
+            && port > 0
+        {
+            return Some(port);
+        }
+        rest = &rest[idx + kw.len()..];
+    }
+    None
+}
+
+fn parse_port_after_colon(lower: &str) -> Option<u16> {
+    // Match host:port patterns like `0.0.0.0:8080`, `[::]:8080`, `localhost:8080`, `/127.0.0.1:8080`,
+    // ignoring `[HH:MM:SS]` timestamps at the start of log lines.
+    let body = if lower.starts_with('[')
+        && let Some(close) = lower.find(']')
+    {
+        &lower[close + 1..]
+    } else {
+        lower
+    };
+    for token in body.split_whitespace() {
+        let clean = token.trim_matches(|c: char| {
+            matches!(c, ',' | '.' | ';' | '(' | ')' | '\'' | '"' | '[' | ']')
+        });
+        if let Some((host, port_str)) = clean.rsplit_once(':')
+            && !host.is_empty()
+            && !host.chars().all(|c| c.is_ascii_digit())
+            && let Ok(port) = port_str.parse::<u16>()
+            && port >= 80
+        {
+            return Some(port);
+        }
+    }
+    None
 }
 
 /// Flatten one log line to the text a terminal would have shown: SGR codes
