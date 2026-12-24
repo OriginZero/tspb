@@ -762,14 +762,19 @@ fn kill_tree(pid: u32) -> Result<()> {
     }
     #[cfg(unix)]
     {
-        let status = Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
+        let out = Command::new("kill")
+            .args(["-TERM", "--", &format!("-{pid}")])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stderr(Stdio::piped())
+            .output()
             .context("sending SIGTERM to process group")?;
-        if !status.success() {
-            anyhow::bail!("kill failed for process group {pid}");
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let err = err.trim();
+            if err.is_empty() {
+                anyhow::bail!("kill failed for process group {pid}");
+            }
+            anyhow::bail!("kill failed for process group {pid}: {err}");
         }
     }
     Ok(())
