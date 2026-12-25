@@ -4,6 +4,16 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-25
+
+### Fixed
+
+- **Windows `.cmd`/`.bat` launch failure when both executable path and arguments contain spaces.**
+  Switch `wrap_command` to `cmd.exe /S /C` with `CommandExt::raw_arg` and an outer
+  quote guard (normalizing `/` to `\`), preventing `cmd.exe` from stripping quotes
+  around paths like `C:\Program Files\JetBrains\...\mvn.cmd` when launching with
+  `--eco` or spaced `vm_options` / `program_args`.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

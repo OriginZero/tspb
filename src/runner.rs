@@ -807,9 +807,8 @@ fn spawn_process(
         .with_context(|| format!("opening session log reader {}", target.log_path.display()))?;
     let _ = reader_file.seek(SeekFrom::Start(start_offset));
 
-    let mut command = wrap_command(target.program, target.cwd);
+    let mut command = wrap_command(target.program, target.args, target.cwd);
     command
-        .args(target.args)
         .current_dir(target.cwd)
         .env("JAVA_HOME", target.jdk_home)
         .env("PATH", prepend_path(&target.jdk_home.join("bin")))
@@ -1311,9 +1310,12 @@ fn push_profiles(out: &mut Vec<String>, raw: &str) {
     }
 }
 
-/// Windows cannot CreateProcess a .cmd directly; wrap it with cmd.exe /C.
+/// Windows cannot CreateProcess a .cmd/.bat directly; wrap it with `cmd.exe /S /C`
+/// and an extra outer quote pair via `raw_arg` so paths with spaces (e.g.
+/// `C:\Program Files\...\mvn.cmd`) combined with quoted arguments containing spaces
+/// (e.g. `-Dspring-boot.run.jvmArguments=...`) are never stripped mid-path by `cmd.exe`.
 /// Other platforms (including Unix wrapper scripts) execute the program as-is.
-fn wrap_command(program: &Path, cwd: &Path) -> Command {
+fn wrap_command(program: &Path, args: &[String], cwd: &Path) -> Command {
     #[cfg(windows)]
     {
         let ext = program
@@ -1322,14 +1324,65 @@ fn wrap_command(program: &Path, cwd: &Path) -> Command {
             .unwrap_or("")
             .to_lowercase();
         if ext == "cmd" || ext == "bat" {
+            use std::os::windows::process::CommandExt;
             let mut c = Command::new("cmd.exe");
-            c.arg("/C").arg(program);
+            c.arg("/S")
+                .arg("/C")
+                .raw_arg(windows_cmd_line(program, args));
             c.current_dir(cwd);
             return c;
         }
     }
     let _ = cwd;
-    Command::new(program)
+    let mut c = Command::new(program);
+    c.args(args);
+    c
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_cmd_line(program: &Path, args: &[String]) -> String {
+    let prog = program.to_string_lossy().replace('/', "\\");
+    let mut inner = format!("\"{}\"", prog.trim_matches('"'));
+    for arg in args {
+        inner.push(' ');
+        inner.push_str(&quote_cmd_arg(arg));
+    }
+    format!("\"{inner}\"")
+}
+
+#[cfg(any(windows, test))]
+fn quote_cmd_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | '\t' | '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')'
+            )
+        });
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
 }
 
 fn prepend_path(bin: &Path) -> String {

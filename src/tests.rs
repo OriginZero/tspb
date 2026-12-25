@@ -4277,3 +4277,96 @@ fn port_conflict_detector_and_console_decoder_handle_edge_cases() {
         assert_eq!(decode_console_bytes(gbk_bytes), "错误: 找不到符号");
     }
 }
+
+#[test]
+fn windows_cmd_line_quotes_spaced_program_and_spaced_args() {
+    let prog = PathBuf::from(
+        r"C:\Program Files\JetBrains\IntelliJ IDEA OSS\plugins/maven-plugin/lib/maven3\bin\mvn.cmd",
+    );
+    let args = vec![
+        "spring-boot:run".to_string(),
+        "-Dspring-boot.run.jvmArguments=-Xms64m -Xmx256m -XX:TieredStopAtLevel=1".to_string(),
+    ];
+    let cmdline = crate::runner::windows_cmd_line(&prog, &args);
+    assert_eq!(
+        cmdline,
+        r#"""C:\Program Files\JetBrains\IntelliJ IDEA OSS\plugins\maven-plugin\lib\maven3\bin\mvn.cmd" spring-boot:run "-Dspring-boot.run.jvmArguments=-Xms64m -Xmx256m -XX:TieredStopAtLevel=1"""#
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn runner_launches_cmd_with_spaces_in_path_and_eco_jvm_args() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!("tspb spaced dir {}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let bin = tmp.join("Program Files").join("maven3").join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        bin.join("mvn.cmd"),
+        "@echo off\r\necho SPACED_CMD_OK\r\necho ARGS=%*\r\nping -n 15 127.0.0.1 >nul\r\n",
+    )
+    .unwrap();
+
+    let mvn = Maven {
+        name: "spaced-mvn".into(),
+        home: tmp.join("Program Files").join("maven3"),
+        version: "3.9".into(),
+        executable: bin.join("mvn.cmd"),
+        origin: Origin::Idea,
+        wrapper: false,
+    };
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: tmp.clone(),
+        version: "17".into(),
+        java: bin.join("java.exe"),
+        origin: Origin::Env,
+    };
+    let project = Project {
+        name: "spaced-app".into(),
+        path: tmp.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("com.example.App".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![launch_config("spring-boot:run", "auto")],
+        origin: Origin::Project,
+    };
+    let cfg = Config {
+        eco_mode: true,
+        build_reactor_deps: false,
+        ..Config::default()
+    };
+    let mut runner = Runner::new(100);
+    let id = runner
+        .launch(&project, &project.launch_configs[0], &jdk, Some(&mvn), &cfg)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut logs = Vec::new();
+    while Instant::now() < deadline {
+        runner.poll();
+        logs = runner.logs_for(&id);
+        if logs.iter().any(|l| l.contains("ARGS=")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(
+        logs.iter().any(|l| l.contains("SPACED_CMD_OK")),
+        "spaced mvn.cmd with spaced --eco args failed to launch: {logs:#?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("-Xmx256m") && l.contains("-XX:TieredStopAtLevel=1")),
+        "eco jvmArguments were lost: {logs:#?}"
+    );
+
+    let _ = runner.stop(&id);
+    let _ = fs::remove_dir_all(&tmp);
+}
