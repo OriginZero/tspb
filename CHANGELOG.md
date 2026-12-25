@@ -4,6 +4,63 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-25
+
+### Added
+
+- **Log search, severity filtering, error jumping & file export.** Inside
+  `CONTENT:LOG`, press `/` to search case-insensitively with Unicode-safe match
+  highlighting and `n` / `N` to step through hits; press `L` to cycle severity
+  filters (`ALL -> WARN+ -> ERROR`) while preserving attached multi-line stack
+  traces; press `]` / `[` to jump across errors and exceptions; and press `S`
+  (or use the right-click menu) to export the active log stream to a `.log` file.
+- **JVM Eco preset & live RSS memory display.** Process scanning now collects
+  resident memory (`memory_mb`) for running JVMs and shows per-service RAM and
+  total RAM in the header and sidebar. Press `E` (or pass `--eco` / set
+  `eco_mode = true`) to launch with low-memory fast-boot flags (`-Xms64m
+  -Xmx256m -XX:TieredStopAtLevel=1 -XX:MaxMetaspaceSize=192m
+  -Dspring.jmx.enabled=false`).
+- **Non-destructive Launch Overrides (`o`) & Spring profile discovery.** Auto-
+  discovers profiles from `application-*.{yml,yaml,properties}`,
+  `bootstrap-*.{yml,yaml,properties}`, `on-profile`, and `<springProfile>` tags,
+  exposing chip toggles plus per-project port, VM options, and program args
+  overrides without modifying `pom.xml` or `.idea`.
+- **Multi-select batch orchestration (`Space` / `u`), port conflict resolver
+  (`K`), and browser shortcut (`O`).** Mark multiple projects to batch start,
+  stop (with confirmation), or restart; automatically detect `BindException` /
+  `Port N was already in use`, identify the occupying process, and kill &
+  relaunch with `K`; open a listening service in the default browser with `O`.
+- **Zero-daemon detached session persistence & reattach.** Managed subprocess
+  stdout/stderr now write directly to session log files tracked in
+  `sessions.toml`, avoiding broken pipes / `SIGPIPE` on detach and letting the
+  next `tspb` launch re-attach live console logs for still-running processes.
+
+### Changed
+
+- **Smart Maven reactor pre-build skipping & forced rebuild (`B`).** Tracks
+  successful reactor build timestamps and skips redundant `mvn install` runs
+  when reactor sources, configs, and POMs are unchanged; press `B` to force a
+  fresh pre-build.
+- **Event-driven UI wakeups & single-pass log snapshots.** Background log
+  tailers mark a dirty flag to wake the render loop immediately when lines
+  arrive, and `DETAIL`/`LOG` share one snapshot per frame.
+- **Two-phase graceful shutdown, ANSI colour & Windows GB18030 decoding.**
+  Stopping managed/external processes attempts graceful termination before
+  escalating to force-kill; `SPRING_OUTPUT_ANSI_ENABLED=ALWAYS` preserves
+  Spring Boot colours over non-TTY streams (`color_output = true`); Windows
+  decodes non-UTF-8 console bytes via GB18030 / ACP fallback to prevent
+  mojibake.
+- **Expanded IDEA & Gradle support.** Parses IDEA `<envs>`,
+  `WORKING_DIRECTORY`, and `<additionalParameters>`, forwards profiles / port /
+  VM options for Gradle `bootRun`, makes `r` rescan asynchronously, stops
+  excluding `javaw.exe` processes during scanning, and adds Windows
+  `System32\tar.exe` / `Expand-Archive` fallback for `tspb update`.
+
+### Fixed
+
+- **Avoid arm64 macOS queue cancellations in CI/Release.** Switched CI and the
+  `x86_64-apple-darwin` release job to `macos-15-intel`.
+
 ## [0.3.6] - 2026-12-24
 
 ### Fixed
