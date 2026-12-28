@@ -35,6 +35,7 @@ pub struct LaunchOptions<'a> {
     pub override_cfg: Option<&'a LaunchOverride>,
     pub eco_mode: bool,
     pub force_build: bool,
+    pub skip_build: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -156,6 +157,7 @@ impl Runner {
                 override_cfg: None,
                 eco_mode: app_cfg.eco_mode,
                 force_build: false,
+                skip_build: !app_cfg.build_on_launch,
             },
         )
     }
@@ -200,7 +202,17 @@ impl Runner {
                 .clone()
                 .unwrap_or_else(|| project.path.clone())
         };
-        let inv = build_invocation_with_options(project, cfg, maven, app_cfg, &opts);
+        let requested_skip = opts.skip_build && !opts.force_build;
+        let has_classes = !requested_skip || has_compiled_classes(project.build, &cwd);
+        let effective_skip_build = requested_skip && has_classes;
+        let no_build_fallback = requested_skip && !has_classes;
+        let effective_opts = LaunchOptions {
+            override_cfg: opts.override_cfg,
+            eco_mode: opts.eco_mode,
+            force_build: opts.force_build,
+            skip_build: effective_skip_build,
+        };
+        let inv = build_invocation_with_options(project, cfg, maven, app_cfg, &effective_opts);
         let mut run_program = inv.program;
         let mut run_args = inv.args;
         if project.build == BuildTool::Maven
@@ -230,7 +242,7 @@ impl Runner {
         // Smart pre-build skip: if this reactor module was already built in this session
         // with the same toolchain/flags and no file in the reactor tree changed since then,
         // skip the redundant `mvn install` step unless `force_build` was requested.
-        let mut skip_reactor = false;
+        let mut skip_reactor = effective_skip_build;
         let mut reactor_snapshot_now: Option<ReactorSnapshot> = None;
         let stamp_key = reactor.as_ref().map(|r| ReactorStampKey {
             root: r.root.clone(),
@@ -239,7 +251,9 @@ impl Runner {
             maven_home: maven_home.clone(),
             extra_args: app_cfg.extra_args.clone(),
         });
-        if let (Some(r), Some(key)) = (reactor.as_ref(), stamp_key.as_ref()) {
+        if !effective_skip_build
+            && let (Some(r), Some(key)) = (reactor.as_ref(), stamp_key.as_ref())
+        {
             reactor_snapshot_now = reactor_source_snapshot(&r.root);
             if !opts.force_build
                 && let Some(stamp) = self.reactor_stamps.get(key)
@@ -249,6 +263,15 @@ impl Runner {
             {
                 skip_reactor = true;
             }
+        }
+
+        if no_build_fallback {
+            push_line(
+                &logs,
+                self.capacity,
+                "[no-build fallback] compiled classes not found, building before launch".into(),
+                &self.dirty,
+            );
         }
 
         let (child, tailer_stop, next_step) = if let Some(ref reactor) = reactor
@@ -329,7 +352,22 @@ impl Runner {
             };
             (child, stop_sig, Some(next))
         } else {
-            if skip_reactor {
+            if effective_skip_build {
+                if let Some(ref r) = reactor {
+                    let (build_program, _) =
+                        build_reactor_invocation(r, &run_program, maven, app_cfg);
+                    if maven.is_none() && run_program.components().count() == 1 {
+                        run_program = build_program;
+                    }
+                }
+                push_line(
+                    &logs,
+                    self.capacity,
+                    "[no-build] skipping reactor pre-build and source compilation (press B to force build)"
+                        .into(),
+                    &self.dirty,
+                );
+            } else if skip_reactor {
                 if let Some(ref r) = reactor {
                     let (build_program, _) =
                         build_reactor_invocation(r, &run_program, maven, app_cfg);
@@ -685,6 +723,7 @@ pub(crate) fn build_invocation(
             override_cfg: None,
             eco_mode: app_cfg.eco_mode,
             force_build: false,
+            skip_build: !app_cfg.build_on_launch,
         },
     );
     (built.program, built.args)
@@ -787,6 +826,14 @@ pub(crate) fn build_invocation_with_options(
     match project.build {
         BuildTool::Maven => {
             args.push("spring-boot:run".into());
+            if opts.skip_build && !opts.force_build {
+                for flag in ["-Dmaven.main.skip=true", "-Dmaven.test.skip=true"] {
+                    let key = flag.split('=').next().unwrap_or(flag);
+                    if !app_cfg.extra_args.iter().any(|a| a.starts_with(key)) {
+                        args.push(flag.into());
+                    }
+                }
+            }
             if cfg.origin != "auto"
                 && let Some(main) = &cfg.main_class
             {
@@ -806,6 +853,19 @@ pub(crate) fn build_invocation_with_options(
         }
         BuildTool::Gradle => {
             args.push("bootRun".into());
+            if opts.skip_build && !opts.force_build {
+                for task in [
+                    "compileJava",
+                    "compileKotlin",
+                    "compileTestJava",
+                    "compileTestKotlin",
+                ] {
+                    if !gradle_excludes_task(&app_cfg.extra_args, task) {
+                        args.push("-x".into());
+                        args.push(task.into());
+                    }
+                }
+            }
             if let Some(main) = &cfg.main_class {
                 args.push(format!("-PmainClass={main}"));
             }
@@ -830,6 +890,41 @@ pub(crate) fn build_invocation_with_options(
         args,
         gradle_jvm_opts,
     }
+}
+
+fn gradle_excludes_task(extra_args: &[String], task: &str) -> bool {
+    let mut i = 0;
+    while i < extra_args.len() {
+        let a = &extra_args[i];
+        if (a == "-x" || a == "--exclude-task")
+            && extra_args.get(i + 1).is_some_and(|next| next == task)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns true when the module already has compiled bytecode on disk so a
+/// no-build launch can proceed without failing immediately with ClassNotFoundException.
+pub(crate) fn has_compiled_classes(build: BuildTool, module_dir: &Path) -> bool {
+    match build {
+        BuildTool::Maven => dir_has_entries(&module_dir.join("target").join("classes")),
+        BuildTool::Gradle => ["java", "kotlin", "groovy", "scala"].iter().any(|lang| {
+            dir_has_entries(
+                &module_dir
+                    .join("build")
+                    .join("classes")
+                    .join(lang)
+                    .join("main"),
+            )
+        }),
+    }
+}
+
+fn dir_has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_some())
 }
 
 struct SpawnTarget<'a> {

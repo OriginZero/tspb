@@ -209,6 +209,12 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(Color::Black).bg(Color::Green).bold(),
         ));
     }
+    if !app.cfg.build_on_launch {
+        spans.push(Span::styled(
+            " NO-BUILD ",
+            Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
+        ));
+    }
     if app.is_rescanning() {
         spans.push(Span::styled(
             " SCAN… ",
@@ -714,7 +720,7 @@ fn keyword_style(text: &str) -> Style {
             Color::Yellow
         } else if lower.contains("started") || lower.contains("build success") {
             Color::Green
-        } else if text.contains("$ ") || text.contains("[pre-build") {
+        } else if text.contains("$ ") || text.contains("[pre-build") || text.contains("[no-build") {
             Color::Cyan
         } else {
             Color::Reset
@@ -972,7 +978,7 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &App) {
         }
         Layer::Content => match app.focus {
             Focus::List => {
-                " ITEMS: j/k move · Space mark · Enter act · o override · E eco · O open · s/R/B · / filter "
+                " ITEMS: j/k move · Space mark · Enter act · o override · E eco · O open · s/R/B/f · / filter "
             }
             Focus::Sidebar => {
                 " WORKSPACES: j/k switch view · E eco · Enter act · z full · Esc panes "
@@ -1050,6 +1056,10 @@ fn render_help(f: &mut Frame<'_>, full: Rect, app: &App) {
         k("o", "launch overrides (discovered profiles, port, VM)"),
         k("E", "toggle JVM Eco mode (-Xmx256m, C1 fast startup)"),
         k("B", "force reactor pre-build & launch/restart"),
+        k(
+            "f",
+            "fast launch without compiling (falls back if classes missing)",
+        ),
         k("O", "open listening service in default browser"),
         k("K", "kill port-conflict blocker & retry failed launch"),
         k("/ w b i d a s R", "filter, status filters, stop, restart"),

@@ -1399,6 +1399,7 @@ impl App {
             Action::Stop => self.stop_selected(),
             Action::Restart => self.restart_selected(),
             Action::ForceBuildLaunch => self.force_build_selected(),
+            Action::FastLaunch => self.fast_launch_selected(),
             Action::Refresh => self.request_rescan(),
             Action::ToggleEco => {
                 self.eco_mode = !self.eco_mode;
@@ -2595,6 +2596,16 @@ impl App {
     }
 
     pub fn launch_project_ext(&mut self, pi: usize, force_build: bool) -> Result<String> {
+        let skip_build = !force_build && !self.cfg.build_on_launch;
+        self.launch_project_with_mode(pi, force_build, skip_build)
+    }
+
+    pub fn launch_project_with_mode(
+        &mut self,
+        pi: usize,
+        force_build: bool,
+        skip_build: bool,
+    ) -> Result<String> {
         if self.inv.jdks.is_empty() {
             anyhow::bail!("no JDK discovered - press r to rescan or set preferred_jdk in config");
         }
@@ -2609,6 +2620,7 @@ impl App {
             override_cfg: override_cfg.as_ref(),
             eco_mode: self.eco_mode,
             force_build,
+            skip_build,
         };
         if self
             .port_conflict
@@ -2636,15 +2648,25 @@ impl App {
                 self.rebuild_rows();
                 self.sync_log_view();
                 let eco_tag = if self.eco_mode { " [ECO]" } else { "" };
-                self.message = if is_building {
+                let build_tag = if skip_build && !force_build && !is_building {
+                    " [NO-BUILD]"
+                } else {
+                    ""
+                };
+                self.message = if is_building && skip_build && !force_build {
+                    format!(
+                        "classes missing, building deps for {}{} with {} ({}) · live log below",
+                        project.name, eco_tag, jdk.name, jdk.version
+                    )
+                } else if is_building {
                     format!(
                         "building deps for {}{} with {} ({}) · live log below",
                         project.name, eco_tag, jdk.name, jdk.version
                     )
                 } else {
                     format!(
-                        "launched {}{} with {} ({}) · log is live",
-                        project.name, eco_tag, jdk.name, jdk.version
+                        "launched {}{}{} with {} ({}) · log is live",
+                        project.name, eco_tag, build_tag, jdk.name, jdk.version
                     )
                 };
                 self.request_process_refresh();
@@ -2743,16 +2765,20 @@ impl App {
     }
 
     fn restart_selected(&mut self) {
-        self.restart_or_build_selected(false);
+        self.restart_or_build_selected(false, !self.cfg.build_on_launch);
     }
 
     fn force_build_selected(&mut self) {
-        self.restart_or_build_selected(true);
+        self.restart_or_build_selected(true, false);
     }
 
-    fn restart_or_build_selected(&mut self, force_build: bool) {
+    fn fast_launch_selected(&mut self) {
+        self.restart_or_build_selected(false, true);
+    }
+
+    fn restart_or_build_selected(&mut self, force_build: bool, skip_build: bool) {
         if !self.marked_projects.is_empty() {
-            self.launch_marked_projects(force_build);
+            self.launch_marked_projects_with_mode(force_build, skip_build);
             return;
         }
         let Some(row) = self.current_row().cloned() else {
@@ -2776,7 +2802,7 @@ impl App {
                 return;
             }
         }
-        if let Err(e) = self.launch_project_ext(pi, force_build) {
+        if let Err(e) = self.launch_project_with_mode(pi, force_build, skip_build) {
             self.message = format!("launch failed: {e:#}");
         }
     }
@@ -2808,6 +2834,13 @@ impl App {
     }
 
     fn launch_marked_projects(&mut self, force_build: bool) {
+        self.launch_marked_projects_with_mode(
+            force_build,
+            !force_build && !self.cfg.build_on_launch,
+        );
+    }
+
+    fn launch_marked_projects_with_mode(&mut self, force_build: bool, skip_build: bool) {
         let targets: Vec<usize> = self
             .inv
             .projects
@@ -2821,14 +2854,17 @@ impl App {
             if let Some(m) = self.runner.find_by_project(&path)
                 && matches!(m.state, RunState::Starting | RunState::Running)
             {
-                if force_build {
+                if force_build || skip_build {
                     let id = m.id.clone();
                     let _ = self.stop_managed(&id);
                 } else {
                     continue;
                 }
             }
-            if self.launch_project_ext(pi, force_build).is_ok() {
+            if self
+                .launch_project_with_mode(pi, force_build, skip_build)
+                .is_ok()
+            {
                 started += 1;
             }
         }
@@ -3707,6 +3743,8 @@ fn is_info_or_lower_header_line(plain: &str) -> bool {
         || body.starts_with("[pre-build]")
         || body.starts_with("[pre-build skipped]")
         || body.starts_with("[pre-build succeeded]")
+        || body.starts_with("[no-build]")
+        || body.starts_with("[no-build fallback]")
     {
         return true;
     }

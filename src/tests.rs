@@ -3082,7 +3082,6 @@ fn runner_two_stage_stops_on_prebuild_failure() {
     let _ = runner.stop(&id);
     let _ = fs::remove_dir_all(&tmp);
 }
-
 #[test]
 fn runner_skips_prebuild_when_disabled_in_config() {
     use std::fs;
@@ -3855,6 +3854,7 @@ fn eco_mode_launch_overrides_profile_discovery_and_batch_marks() {
             override_cfg: Some(ov),
             eco_mode: app.eco_mode,
             force_build: false,
+            skip_build: false,
         },
     );
     assert!(
@@ -3887,6 +3887,7 @@ fn eco_mode_launch_overrides_profile_discovery_and_batch_marks() {
             override_cfg: Some(ov),
             eco_mode: app.eco_mode,
             force_build: false,
+            skip_build: false,
         },
     );
     assert!(
@@ -4061,6 +4062,7 @@ fn smart_reactor_prebuild_skips_unchanged_tree_and_rebuilds_on_edit_or_force() {
                     override_cfg: None,
                     eco_mode: false,
                     force_build,
+                    skip_build: false,
                 },
             )
             .unwrap();
@@ -4618,4 +4620,322 @@ fn runner_launches_cmd_with_spaces_in_path_and_eco_jvm_args() {
 
     let _ = runner.stop(&id);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn no_build_invocation_skips_compile_without_skipping_resources() {
+    let mvn_proj = Project {
+        name: "svc-mvn".into(),
+        path: PathBuf::from("/tmp/svc-mvn"),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("com.example.App".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![launch_config("spring-boot:run", "auto")],
+        origin: Origin::Project,
+    };
+    let cfg = Config::default();
+    assert!(cfg.build_on_launch, "default must compile on launch");
+
+    let built_mvn = crate::runner::build_invocation_with_options(
+        &mvn_proj,
+        &mvn_proj.launch_configs[0],
+        None,
+        &cfg,
+        &crate::runner::LaunchOptions {
+            skip_build: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        built_mvn.args.contains(&"-Dmaven.main.skip=true".into()),
+        "{:?}",
+        built_mvn.args
+    );
+    assert!(
+        built_mvn.args.contains(&"-Dmaven.test.skip=true".into()),
+        "{:?}",
+        built_mvn.args
+    );
+    assert!(
+        !built_mvn
+            .args
+            .iter()
+            .any(|a| a.contains("maven.resources.skip")),
+        "resources must remain enabled so config edits apply: {:?}",
+        built_mvn.args
+    );
+
+    // force_build wins over skip_build.
+    let built_mvn_forced = crate::runner::build_invocation_with_options(
+        &mvn_proj,
+        &mvn_proj.launch_configs[0],
+        None,
+        &cfg,
+        &crate::runner::LaunchOptions {
+            skip_build: true,
+            force_build: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !built_mvn_forced
+            .args
+            .iter()
+            .any(|a| a.contains("maven.main.skip"))
+    );
+
+    // Duplicate flags in extra_args are not appended twice.
+    let cfg_dedup = Config {
+        extra_args: vec!["-Dmaven.main.skip=false".into()],
+        ..Default::default()
+    };
+    let built_mvn_dedup = crate::runner::build_invocation_with_options(
+        &mvn_proj,
+        &mvn_proj.launch_configs[0],
+        None,
+        &cfg_dedup,
+        &crate::runner::LaunchOptions {
+            skip_build: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        built_mvn_dedup
+            .args
+            .iter()
+            .filter(|a| a.starts_with("-Dmaven.main.skip="))
+            .count(),
+        1
+    );
+
+    let gradle_proj = Project {
+        name: "svc-gradle".into(),
+        path: PathBuf::from("/tmp/svc-gradle"),
+        build: BuildTool::Gradle,
+        has_wrapper: true,
+        main_class: Some("com.example.App".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![launch_config("bootRun", "auto")],
+        origin: Origin::Project,
+    };
+    let built_gradle = crate::runner::build_invocation_with_options(
+        &gradle_proj,
+        &gradle_proj.launch_configs[0],
+        None,
+        &cfg,
+        &crate::runner::LaunchOptions {
+            skip_build: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        built_gradle
+            .args
+            .windows(2)
+            .any(|w| w == ["-x", "compileJava"]),
+        "{:?}",
+        built_gradle.args
+    );
+    assert!(
+        built_gradle
+            .args
+            .windows(2)
+            .any(|w| w == ["-x", "compileKotlin"]),
+        "{:?}",
+        built_gradle.args
+    );
+    assert!(
+        !built_gradle.args.iter().any(|a| a == "processResources"),
+        "processResources must stay enabled: {:?}",
+        built_gradle.args
+    );
+}
+
+#[test]
+fn no_build_launch_falls_back_when_classes_missing_and_skips_when_present() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!("tspb-no-build-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let root = tmp.join("repo");
+    let start = root.join("app-start");
+    let bin = tmp.join("bin");
+    fs::create_dir_all(start.join("src/main/java")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modules><module>app-start</module></modules></project>",
+    )
+    .unwrap();
+    fs::write(
+        start.join("pom.xml"),
+        "<project><artifactId>app-start</artifactId></project>",
+    )
+    .unwrap();
+    fs::write(
+        start.join("src/main/java/App.java"),
+        "public class App {}\n",
+    )
+    .unwrap();
+
+    let win = "@echo off\r\n\
+        echo %* | findstr /C:\"install\" >nul\r\n\
+        if %ERRORLEVEL%==0 (\r\n\
+            echo PREBUILD_RAN\r\n\
+            exit /b 0\r\n\
+        )\r\n\
+        echo RUN_ARGS=%*\r\n\
+        echo Started App in 0.2 seconds\r\n\
+        exit /b 0\r\n";
+    let unix = "#!/bin/sh\n\
+        case \"$*\" in\n\
+          *install*) echo \"PREBUILD_RAN\"; exit 0 ;;\n\
+        esac\n\
+        echo \"RUN_ARGS=$*\"\n\
+        echo \"Started App in 0.2 seconds\"\n\
+        exit 0\n";
+    let mvn = write_fake_mvn(&bin, "fake-mvn-nobuild", win, unix);
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: tmp.clone(),
+        version: "17".into(),
+        java: tmp.join("java"),
+        origin: Origin::Env,
+    };
+    let project = Project {
+        name: "app-start".into(),
+        path: start.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("App".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![launch_config("spring-boot:run", "auto")],
+        origin: Origin::Project,
+    };
+    let cfg = Config {
+        build_on_launch: false,
+        ..Default::default()
+    };
+    let mut runner = Runner::new(200);
+
+    let run_to_exit =
+        |runner: &mut Runner, opts: crate::runner::LaunchOptions<'_>| -> Vec<String> {
+            let id = runner
+                .launch_with_options(
+                    &project,
+                    &project.launch_configs[0],
+                    &jdk,
+                    Some(&mvn),
+                    &cfg,
+                    opts,
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                runner.poll();
+                if matches!(
+                    runner.managed[&id].state,
+                    RunState::Exited | RunState::Failed
+                ) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let logs = runner.logs_for(&id);
+            let _ = runner.stop(&id);
+            logs
+        };
+
+    // 1. No target/classes yet -> must fall back to compiling & running reactor pre-build.
+    let logs_fallback = run_to_exit(
+        &mut runner,
+        crate::runner::LaunchOptions {
+            skip_build: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        logs_fallback
+            .iter()
+            .any(|l| l.contains("[no-build fallback]")),
+        "expected fallback message when classes missing: {logs_fallback:#?}"
+    );
+    assert!(
+        logs_fallback.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "expected reactor pre-build on fallback: {logs_fallback:#?}"
+    );
+
+    // 2. Populate target/classes -> no-build must skip pre-build and pass maven skip flags.
+    fs::create_dir_all(start.join("target/classes")).unwrap();
+    fs::write(start.join("target/classes/App.class"), b"bytecode").unwrap();
+    let logs_skip = run_to_exit(
+        &mut runner,
+        crate::runner::LaunchOptions {
+            skip_build: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        logs_skip.iter().any(|l| l.contains("[no-build]")),
+        "expected [no-build] marker: {logs_skip:#?}"
+    );
+    assert!(
+        !logs_skip.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "no-build must skip reactor pre-build: {logs_skip:#?}"
+    );
+    assert!(
+        logs_skip
+            .iter()
+            .any(|l| l.contains("-Dmaven.main.skip=true") && l.contains("-Dmaven.test.skip=true")),
+        "expected maven skip flags in launch args: {logs_skip:#?}"
+    );
+
+    // 3. Force build (`B`) overrides no-build even when target/classes exists.
+    let logs_force = run_to_exit(
+        &mut runner,
+        crate::runner::LaunchOptions {
+            skip_build: true,
+            force_build: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        logs_force.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "force_build must override skip_build: {logs_force:#?}"
+    );
+    assert!(
+        !logs_force
+            .iter()
+            .any(|l| l.contains("-Dmaven.main.skip=true"))
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn f_key_maps_to_fast_launch_action() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    assert_eq!(
+        crate::event::translate(
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
+            false,
+            false,
+            'b'
+        ),
+        Action::FastLaunch
+    );
+    assert_eq!(
+        crate::event::translate(
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            false,
+            false,
+            'b'
+        ),
+        Action::PageDown
+    );
 }

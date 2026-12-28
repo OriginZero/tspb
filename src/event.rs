@@ -40,6 +40,7 @@ pub enum Action {
     Stop,
     Restart,
     ForceBuildLaunch,
+    FastLaunch,
     Refresh,
     Focus(u8), // 0 = sidebar, 1 = list, 2 = log
     ToggleSidebar,
@@ -198,6 +199,7 @@ fn translate_key(k: KeyEvent, prefix_active: bool, editing: bool, prefix_char: c
         KeyCode::Char('s') | KeyCode::Char('x') => Action::Stop,
         KeyCode::Char('R') => Action::Restart,
         KeyCode::Char('B') => Action::ForceBuildLaunch,
+        KeyCode::Char('f') => Action::FastLaunch,
         KeyCode::Char('r') => Action::Refresh,
         KeyCode::Char('J') => Action::JdkPicker,
         KeyCode::Char('M') => Action::MavenPicker,

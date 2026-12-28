@@ -66,6 +66,9 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--no-build-deps") {
         cfg.build_reactor_deps = false;
     }
+    if args.iter().any(|a| a == "--no-build") {
+        cfg.build_on_launch = false;
+    }
     if args.iter().any(|a| a == "--eco") {
         cfg.eco_mode = true;
     }
@@ -535,6 +538,7 @@ fn print_cli_help() {
          --wide                    index global roots plus IDEA recent projects\n  \
          --all-modules             also list non-launchable parent/library modules\n  \
          --no-build-deps           skip pre-building Maven reactor dependencies before launch\n  \
+         --no-build                skip compiling sources on launch (falls back if classes missing)\n  \
          --eco                     enable low-memory fast-boot JVM preset (-Xmx256m, C1 JIT)\n  \
          --max-depth N             project scan depth (default 6)\n  \
          --jdk SUBSTRING           force a JDK by name (overrides pom version matching)\n  \
