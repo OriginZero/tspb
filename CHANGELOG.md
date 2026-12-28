@@ -4,6 +4,25 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-28
+
+### Fixed
+
+- **Smart Maven reactor pre-build falsely skipped recompilation after source changes.**
+  Replaced the depth-limited `latest_reactor_source_mtime` scan (`max_depth(8)` and
+  silent `take(25_000)` truncation) with a full-tree `reactor_source_snapshot`
+  tracking file count, newest mtime, and an order-independent metadata fingerprint.
+  Now detects edits in deep Java/Kotlin package trees, all files under `src/`
+  (including templates like `.ftl`/`.html` and packages named `out`/`build`/`bin`/
+  `vendor`/`dist`), deletions, and renames; fails safe to rebuild when the scan
+  exceeds its safety cap or hits metadata errors. Stamp keys also include JDK,
+  Maven, and `extra_args`, and skip only when `latest_mtime < build_started_at`.
+- **IDEA `WORKING_DIRECTORY` prevented Maven reactor pre-build discovery.**
+  When an IDEA run configuration sets `WORKING_DIRECTORY` to `$PROJECT_DIR$` or a
+  non-module subdirectory, Maven now still runs from the module directory to locate
+  its enclosing reactor while forwarding `-Dspring-boot.run.workingDirectory=<dir>`
+  to preserve the runtime working directory.
+
 ## [0.4.1] - 2026-12-25
 
 ### Fixed

@@ -302,9 +302,24 @@ pub(crate) fn find_maven_reactor(module_dir: &Path) -> Option<MavenReactor> {
     })
 }
 
-/// Return the newest modification timestamp among `pom.xml` and source/resource
-/// files inside a Maven reactor tree (excluding `target/`, `.git/`, `.idea/`, `logs/`).
-pub(crate) fn latest_reactor_source_mtime(reactor_root: &Path) -> Option<std::time::SystemTime> {
+/// Snapshot of all build-relevant files inside a Maven reactor tree.
+/// Combines file count, newest modification time, and an order-independent
+/// content-metadata fingerprint so edits (including deep Java packages,
+/// non-standard resource extensions, additions, deletions, and renames)
+/// always invalidate the pre-build stamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReactorSnapshot {
+    pub file_count: usize,
+    pub latest_mtime: std::time::SystemTime,
+    pub fingerprint: u64,
+}
+
+/// Walk the entire Maven reactor tree (with no shallow depth cutoff) and
+/// compute a [`ReactorSnapshot`]. Returns `None` if the tree cannot be
+/// completely inspected (e.g. exceeds the safety cap or contains no matching
+/// files), signaling callers to fail safe and run the pre-build.
+pub(crate) fn reactor_source_snapshot(reactor_root: &Path) -> Option<ReactorSnapshot> {
+    const MAX_ENTRIES: usize = 100_000;
     const SOURCE_EXTS: &[&str] = &[
         "java",
         "kt",
@@ -317,35 +332,115 @@ pub(crate) fn latest_reactor_source_mtime(reactor_root: &Path) -> Option<std::ti
         "properties",
         "json",
         "sql",
+        "html",
+        "ftl",
+        "vm",
+        "jsp",
+        "txt",
+        "conf",
+        "toml",
+        "proto",
+        "graphql",
+        "xsd",
+        "wsdl",
     ];
-    let mut latest: Option<std::time::SystemTime> = None;
+    let mut file_count = 0usize;
+    let mut latest_mtime: Option<std::time::SystemTime> = None;
+    let mut fingerprint = 0u64;
+    let mut visited = 0usize;
+
     let walker = WalkDir::new(reactor_root)
-        .max_depth(8)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !is_skipped(e));
-    for entry in walker.filter_map(Result::ok).take(25_000) {
+        .filter_entry(|e| !is_reactor_walk_skipped(e));
+    for entry in walker.filter_map(Result::ok) {
+        visited += 1;
+        if visited > MAX_ENTRIES {
+            return None;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();
-        let relevant = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| SOURCE_EXTS.iter().any(|k| ext.eq_ignore_ascii_case(k)));
+        let rel = path.strip_prefix(reactor_root).unwrap_or(path);
+        let in_src = rel.components().any(|c| c.as_os_str() == "src");
+        let relevant = in_src
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| SOURCE_EXTS.iter().any(|k| ext.eq_ignore_ascii_case(k)));
         if !relevant {
             continue;
         }
-        if let Ok(meta) = entry.metadata()
-            && let Ok(mod_time) = meta.modified()
-        {
-            latest = Some(match latest {
-                Some(prev) if prev >= mod_time => prev,
-                _ => mod_time,
-            });
+        let Ok(meta) = entry.metadata() else {
+            return None;
+        };
+        let Ok(mod_time) = meta.modified() else {
+            return None;
+        };
+        file_count += 1;
+        latest_mtime = Some(match latest_mtime {
+            Some(prev) if prev >= mod_time => prev,
+            _ => mod_time,
+        });
+        let mtime_nanos = mod_time
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in rel.to_string_lossy().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        for b in meta.len().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for b in mtime_nanos.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // Order-independent combine so directory iteration order never causes churn.
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        fingerprint = fingerprint.wrapping_add(h);
     }
-    latest
+    let latest_mtime = latest_mtime?;
+    Some(ReactorSnapshot {
+        file_count,
+        latest_mtime,
+        fingerprint,
+    })
+}
+
+fn is_reactor_walk_skipped(e: &DirEntry) -> bool {
+    if e.depth() == 0 || !e.file_type().is_dir() {
+        return false;
+    }
+    let Some(name) = e.file_name().to_str() else {
+        return false;
+    };
+    if name.starts_with('.')
+        || matches!(
+            name,
+            "target"
+                | "node_modules"
+                | "logs"
+                | "coverage"
+                | "cmake-build-debug"
+                | "__pycache__"
+                | "venv"
+        )
+    {
+        return true;
+    }
+    // Skip root/module-level output dirs like `build/`, `out/`, `dist/`, `bin/`, `obj/`, `vendor/`,
+    // but never skip Java/Kotlin packages with those names inside `src/`.
+    let in_src = e.path().components().any(|c| c.as_os_str() == "src");
+    !in_src && matches!(name, "build" | "out" | "dist" | "bin" | "obj" | "vendor")
 }
 
 /// Discover available Spring profiles from `application-<profile>.*`, `bootstrap-<profile>.*`,

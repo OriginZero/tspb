@@ -4122,6 +4122,255 @@ fn smart_reactor_prebuild_skips_unchanged_tree_and_rebuilds_on_edit_or_force() {
 }
 
 #[test]
+fn reactor_prebuild_detects_deep_packages_resources_out_package_and_deletions() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!("tspb-deep-reactor-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let root = tmp.join("repo");
+    let start = root.join("parent/app-start");
+    let biz = root.join("parent/app-biz");
+    let deep_java = biz.join("src/main/java/com/company/project/domain/service/impl/UserImpl.java");
+    let out_pkg_java = biz.join("src/main/java/com/company/out/OutDto.java");
+    let ftl_tpl = biz.join("src/main/resources/templates/mail.ftl");
+    let bin = tmp.join("bin");
+
+    fs::create_dir_all(start.join("src/main/java")).unwrap();
+    fs::create_dir_all(deep_java.parent().unwrap()).unwrap();
+    fs::create_dir_all(out_pkg_java.parent().unwrap()).unwrap();
+    fs::create_dir_all(ftl_tpl.parent().unwrap()).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modules><module>parent</module></modules></project>",
+    )
+    .unwrap();
+    fs::write(
+        root.join("parent/pom.xml"),
+        "<project><modules><module>app-biz</module><module>app-start</module></modules></project>",
+    )
+    .unwrap();
+    fs::write(
+        biz.join("pom.xml"),
+        "<project><artifactId>app-biz</artifactId></project>",
+    )
+    .unwrap();
+    fs::write(
+        start.join("pom.xml"),
+        "<project><artifactId>app-start</artifactId></project>",
+    )
+    .unwrap();
+    fs::write(deep_java.as_path(), "public class UserImpl {}\n").unwrap();
+    fs::write(out_pkg_java.as_path(), "public class OutDto {}\n").unwrap();
+    fs::write(ftl_tpl.as_path(), "<p>v1</p>\n").unwrap();
+
+    let win = "@echo off\r\n\
+        echo %* | findstr /C:\"install\" >nul\r\n\
+        if %ERRORLEVEL%==0 (\r\n\
+            echo PREBUILD_RAN\r\n\
+            exit /b 0\r\n\
+        )\r\n\
+        echo Started App in 0.2 seconds\r\n\
+        exit /b 0\r\n";
+    let unix = "#!/bin/sh\n\
+        case \"$*\" in\n\
+          *install*) echo \"PREBUILD_RAN\"; exit 0 ;;\n\
+        esac\n\
+        echo \"Started App in 0.2 seconds\"\n\
+        exit 0\n";
+    let mvn = write_fake_mvn(&bin, "fake-mvn-deep", win, unix);
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: tmp.clone(),
+        version: "17".into(),
+        java: tmp.join("java"),
+        origin: Origin::Env,
+    };
+    let project = Project {
+        name: "app-start".into(),
+        path: start.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("App".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![launch_config("spring-boot:run", "auto")],
+        origin: Origin::Project,
+    };
+    let cfg = Config::default();
+    let mut runner = Runner::new(200);
+
+    let run_to_exit = |runner: &mut Runner| -> Vec<String> {
+        let id = runner
+            .launch_with_options(
+                &project,
+                &project.launch_configs[0],
+                &jdk,
+                Some(&mvn),
+                &cfg,
+                crate::runner::LaunchOptions::default(),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            runner.poll();
+            if matches!(
+                runner.managed[&id].state,
+                RunState::Exited | RunState::Failed
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let logs = runner.logs_for(&id);
+        let _ = runner.stop(&id);
+        logs
+    };
+
+    std::thread::sleep(Duration::from_millis(50));
+    let logs1 = run_to_exit(&mut runner);
+    assert!(logs1.iter().any(|l| l.contains("PREBUILD_RAN")));
+
+    let logs2 = run_to_exit(&mut runner);
+    assert!(logs2.iter().any(|l| l.contains("[pre-build skipped]")));
+
+    // Edit file at depth 12 below reactor root.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&deep_java, "public class UserImpl { int v = 2; }\n").unwrap();
+    let logs3 = run_to_exit(&mut runner);
+    assert!(
+        logs3.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "deep Java edit (>8 levels) must trigger pre-build: {logs3:#?}"
+    );
+
+    // Edit non-standard template resource extension under src/.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&ftl_tpl, "<p>v2</p>\n").unwrap();
+    let logs4 = run_to_exit(&mut runner);
+    assert!(
+        logs4.iter().any(|l| l.contains("PREBUILD_RAN")),
+        ".ftl template edit must trigger pre-build: {logs4:#?}"
+    );
+
+    // Edit Java file inside a package literally named `out`.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&out_pkg_java, "public class OutDto { String x; }\n").unwrap();
+    let logs5 = run_to_exit(&mut runner);
+    assert!(
+        logs5.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "edit under src/.../out package must trigger pre-build: {logs5:#?}"
+    );
+
+    // Delete a resource file.
+    fs::remove_file(&ftl_tpl).unwrap();
+    let logs6 = run_to_exit(&mut runner);
+    assert!(
+        logs6.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "deleting a resource file must trigger pre-build: {logs6:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn reactor_prebuild_runs_when_idea_workdir_is_project_root() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!("tspb-idea-wd-reactor-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let root = tmp.join("repo");
+    let start = root.join("app-start");
+    let bin = tmp.join("bin");
+    fs::create_dir_all(start.join("src/main/java")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modules><module>app-start</module></modules></project>",
+    )
+    .unwrap();
+    fs::write(
+        start.join("pom.xml"),
+        "<project><artifactId>app-start</artifactId></project>",
+    )
+    .unwrap();
+
+    let win = "@echo off\r\n\
+        echo %* | findstr /C:\"install\" >nul\r\n\
+        if %ERRORLEVEL%==0 (\r\n\
+            echo PREBUILD_RAN\r\n\
+            exit /b 0\r\n\
+        )\r\n\
+        echo Started App in 0.2 seconds\r\n\
+        exit /b 0\r\n";
+    let unix = "#!/bin/sh\n\
+        case \"$*\" in\n\
+          *install*) echo \"PREBUILD_RAN\"; exit 0 ;;\n\
+        esac\n\
+        echo \"Started App in 0.2 seconds\"\n\
+        exit 0\n";
+    let mvn = write_fake_mvn(&bin, "fake-mvn-wd", win, unix);
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: tmp.clone(),
+        version: "17".into(),
+        java: tmp.join("java"),
+        origin: Origin::Env,
+    };
+    let mut lc = launch_config("App", "IDEA run configuration");
+    lc.module_dir = Some(root.clone());
+    let project = Project {
+        name: "app-start".into(),
+        path: start.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("App".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![lc],
+        origin: Origin::Project,
+    };
+    let cfg = Config::default();
+    let mut runner = Runner::new(200);
+    let id = runner
+        .launch_with_options(
+            &project,
+            &project.launch_configs[0],
+            &jdk,
+            Some(&mvn),
+            &cfg,
+            crate::runner::LaunchOptions::default(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        runner.poll();
+        if matches!(
+            runner.managed[&id].state,
+            RunState::Exited | RunState::Failed
+        ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let logs = runner.logs_for(&id);
+    let _ = runner.stop(&id);
+    assert!(
+        logs.iter().any(|l| l.contains("PREBUILD_RAN")),
+        "reactor pre-build must run even when IDEA WORKING_DIRECTORY is $PROJECT_DIR$: {logs:#?}"
+    );
+    let expected_wd = format!("-Dspring-boot.run.workingDirectory={}", root.display());
+    assert!(
+        logs.iter().any(|l| l.contains(&expected_wd)),
+        "expected {expected_wd} in launch command: {logs:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn detached_session_persists_log_file_and_reattaches_on_next_open() {
     use std::fs;
     let tmp = std::env::temp_dir().join(format!("tspb-detach-reattach-{}", std::process::id()));

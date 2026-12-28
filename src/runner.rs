@@ -2,7 +2,9 @@ use crate::config::Config as AppConfig;
 use crate::model::{
     BuildTool, Jdk, LaunchConfig, LaunchOverride, Maven, Project, RunState, RunningApp,
 };
-use crate::scan::project::{MavenReactor, find_maven_reactor, latest_reactor_source_mtime};
+use crate::scan::project::{
+    MavenReactor, ReactorSnapshot, find_maven_reactor, reactor_source_snapshot,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -51,6 +53,21 @@ struct SessionManifest {
     sessions: Vec<SessionRecord>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ReactorStampKey {
+    root: PathBuf,
+    module_rel: String,
+    jdk_home: PathBuf,
+    maven_home: Option<PathBuf>,
+    extra_args: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ReactorBuildStamp {
+    snapshot: ReactorSnapshot,
+    build_started_at: SystemTime,
+}
+
 struct PendingStep {
     program: PathBuf,
     args: Vec<String>,
@@ -62,7 +79,7 @@ struct PendingStep {
     envs: Vec<(String, String)>,
     color_output: bool,
     gradle_jvm_opts: Option<String>,
-    reactor_stamp: Option<((PathBuf, String), SystemTime)>,
+    reactor_stamp: Option<(ReactorStampKey, ReactorBuildStamp)>,
 }
 
 pub struct Managed {
@@ -93,9 +110,9 @@ pub struct Runner {
     pub managed: HashMap<String, Managed>,
     capacity: usize,
     dirty: Arc<AtomicBool>,
-    /// Tracks `(reactor_root, module_rel) -> build_start_time` of successful pre-builds
+    /// Tracks successful reactor pre-builds keyed by reactor/module/toolchain/flags
     /// so unchanged upstream reactor trees skip redundant `mvn install` cycles.
-    reactor_stamps: HashMap<(PathBuf, String), SystemTime>,
+    reactor_stamps: HashMap<ReactorStampKey, ReactorBuildStamp>,
 }
 
 impl Default for Runner {
@@ -163,14 +180,41 @@ impl Runner {
             }
         }
 
-        let cwd = cfg
-            .module_dir
-            .clone()
-            .filter(|d| d.is_dir())
-            .unwrap_or_else(|| project.path.clone());
+        let configured_workdir = cfg.module_dir.clone().filter(|d| d.is_dir());
+        let cwd = if project.build == BuildTool::Maven {
+            // IDEA run configurations frequently set WORKING_DIRECTORY to `$PROJECT_DIR$`
+            // or a custom subdirectory. Maven itself must still execute from the module
+            // directory so it builds the right module and locates its enclosing reactor;
+            // we forward the distinct runtime working directory via
+            // `-Dspring-boot.run.workingDirectory=...`.
+            match configured_workdir.as_ref() {
+                Some(d) if d.join("pom.xml").is_file() && find_maven_reactor(d).is_some() => {
+                    d.clone()
+                }
+                _ if project.path.join("pom.xml").is_file() => project.path.clone(),
+                Some(d) => d.clone(),
+                None => project.path.clone(),
+            }
+        } else {
+            configured_workdir
+                .clone()
+                .unwrap_or_else(|| project.path.clone())
+        };
         let inv = build_invocation_with_options(project, cfg, maven, app_cfg, &opts);
         let mut run_program = inv.program;
-        let run_args = inv.args;
+        let mut run_args = inv.args;
+        if project.build == BuildTool::Maven
+            && let Some(ref wd) = configured_workdir
+            && wd != &cwd
+            && !run_args
+                .iter()
+                .any(|a| a.starts_with("-Dspring-boot.run.workingDirectory="))
+        {
+            run_args.push(format!(
+                "-Dspring-boot.run.workingDirectory={}",
+                wd.display()
+            ));
+        }
         let gradle_jvm_opts = inv.gradle_jvm_opts;
 
         let reactor = (project.build == BuildTool::Maven && app_cfg.build_reactor_deps)
@@ -184,15 +228,24 @@ impl Runner {
         let log_path = allocate_session_log_path(&project.name)?;
 
         // Smart pre-build skip: if this reactor module was already built in this session
-        // and no pom.xml or source/resource file in the reactor tree changed since then,
+        // with the same toolchain/flags and no file in the reactor tree changed since then,
         // skip the redundant `mvn install` step unless `force_build` was requested.
         let mut skip_reactor = false;
-        if let Some(ref r) = reactor
-            && !opts.force_build
-        {
-            let key = (r.root.clone(), r.module_rel.clone());
-            if let Some(&built_at) = self.reactor_stamps.get(&key)
-                && latest_reactor_source_mtime(&r.root).is_some_and(|latest| latest <= built_at)
+        let mut reactor_snapshot_now: Option<ReactorSnapshot> = None;
+        let stamp_key = reactor.as_ref().map(|r| ReactorStampKey {
+            root: r.root.clone(),
+            module_rel: r.module_rel.clone(),
+            jdk_home: jdk.home.clone(),
+            maven_home: maven_home.clone(),
+            extra_args: app_cfg.extra_args.clone(),
+        });
+        if let (Some(r), Some(key)) = (reactor.as_ref(), stamp_key.as_ref()) {
+            reactor_snapshot_now = reactor_source_snapshot(&r.root);
+            if !opts.force_build
+                && let Some(stamp) = self.reactor_stamps.get(key)
+                && let Some(ref cur) = reactor_snapshot_now
+                && cur == &stamp.snapshot
+                && cur.latest_mtime < stamp.build_started_at
             {
                 skip_reactor = true;
             }
@@ -252,7 +305,15 @@ impl Runner {
                 self.capacity,
                 false,
             )?;
-            let stamp_key = (reactor.root.clone(), reactor.module_rel.clone());
+            let reactor_stamp = stamp_key.zip(reactor_snapshot_now).map(|(key, snapshot)| {
+                (
+                    key,
+                    ReactorBuildStamp {
+                        snapshot,
+                        build_started_at,
+                    },
+                )
+            });
             let next = PendingStep {
                 program: run_program,
                 args: run_args,
@@ -264,7 +325,7 @@ impl Runner {
                 envs: cfg.envs.clone(),
                 color_output: app_cfg.color_output,
                 gradle_jvm_opts,
-                reactor_stamp: Some((stamp_key, build_started_at)),
+                reactor_stamp,
             };
             (child, stop_sig, Some(next))
         } else {
