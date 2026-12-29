@@ -1,5 +1,5 @@
 use crate::app::{ActiveLogSnapshot, App, Focus, Layer, LogMenuItem, Mode, StatusFilter};
-use crate::model::{LogLevelFilter, Origin, RowKind, RunState, View};
+use crate::model::{LogLevelFilter, Origin, RowKind, RunState, SpringConfigKind, View};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{
@@ -76,6 +76,7 @@ pub fn render(f: &mut Frame<'_>, app: &mut App) {
         Mode::JdkPicker => render_picker(f, full, app, "SELECT JDK"),
         Mode::MavenPicker => render_picker(f, full, app, "SELECT MAVEN"),
         Mode::ConfigPicker => render_picker(f, full, app, "SELECT LAUNCH CONFIG"),
+        Mode::YmlPicker => render_yml_picker(f, full, app),
         Mode::Override => render_override(f, full, app),
         Mode::ConfirmStop => {
             let (title, body) = if !app.confirm_batch_pids.is_empty() {
@@ -172,12 +173,19 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(Color::Black).bg(ACCENT).bold(),
         ),
     };
+    let yml_part = match app.current_yml_info() {
+        Some((label, count, overridden)) if overridden || count > 0 => {
+            format!("  |  YML: {}", truncate(&label, 28))
+        }
+        _ => String::new(),
+    };
     let tools = Span::styled(
         format!(
-            " JDK: {}  |  MVN: {}  |  CFG: {} ",
+            " JDK: {}  |  MVN: {}  |  CFG: {}{} ",
             app.jdk_label(),
             app.maven_label(),
-            app.current_config_label()
+            app.current_config_label(),
+            yml_part
         ),
         Style::default().fg(DIM),
     );
@@ -589,25 +597,49 @@ fn render_detail(f: &mut Frame<'_>, area: Rect, app: &App, snap: Option<&ActiveL
                 Style::default().fg(DIM),
             ),
         ]),
-        Line::from(vec![
-            Span::styled(" TOOLCHAIN ", Style::default().fg(DIM)),
-            Span::styled(
-                format!("JDK {}  ", app.jdk_label()),
-                Style::default().fg(Color::Green),
-            ),
-            Span::styled(
-                format!("MVN {}  ", app.maven_label()),
-                Style::default().fg(Color::Blue),
-            ),
-            Span::styled(
-                format!("CFG {}", app.current_config_label()),
-                Style::default().fg(Color::Magenta),
-            ),
-            Span::styled(
-                if app.eco_mode { "  [ECO]" } else { "" },
-                Style::default().fg(Color::Green).bold(),
-            ),
-        ]),
+        Line::from({
+            let mut tc_spans = vec![
+                Span::styled(" TOOLCHAIN ", Style::default().fg(DIM)),
+                Span::styled(
+                    format!("JDK {}  ", app.jdk_label()),
+                    Style::default().fg(Color::Green),
+                ),
+                Span::styled(
+                    format!("MVN {}  ", app.maven_label()),
+                    Style::default().fg(Color::Blue),
+                ),
+                Span::styled(
+                    format!("CFG {}", app.current_config_label()),
+                    Style::default().fg(Color::Magenta),
+                ),
+            ];
+            if let Some((yml_label, count, overridden)) = app.current_yml_info() {
+                let yml_text = if overridden {
+                    format!("  YML {}", truncate(&yml_label, 30))
+                } else if count > 0 {
+                    format!("  YML {} ({count}·p)", truncate(&yml_label, 24))
+                } else {
+                    format!("  YML {}", truncate(&yml_label, 24))
+                };
+                tc_spans.push(Span::styled(
+                    yml_text,
+                    if overridden {
+                        Style::default().fg(PICKED).bold()
+                    } else if count > 0 {
+                        Style::default().fg(ACCENT)
+                    } else {
+                        Style::default().fg(DIM)
+                    },
+                ));
+            }
+            if app.eco_mode {
+                tc_spans.push(Span::styled(
+                    "  [ECO]",
+                    Style::default().fg(Color::Green).bold(),
+                ));
+            }
+            tc_spans
+        }),
         log_line,
     ];
     f.render_widget(
@@ -978,7 +1010,7 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &App) {
         }
         Layer::Content => match app.focus {
             Focus::List => {
-                " ITEMS: j/k move · Space mark · Enter act · o override · E eco · O open · s/R/B/f · / filter "
+                " ITEMS: j/k move · Enter act · p yml · o override · E eco · s/R/B/f · Space mark · / filter "
             }
             Focus::Sidebar => {
                 " WORKSPACES: j/k switch view · E eco · Enter act · z full · Esc panes "
@@ -1053,7 +1085,8 @@ fn render_help(f: &mut Frame<'_>, full: Rect, app: &App) {
             "Space / u",
             "mark/unmark projects for batch start/stop / clear",
         ),
-        k("o", "launch overrides (discovered profiles, port, VM)"),
+        k("p", "switch YML / Spring profile config (R/f/B launch)"),
+        k("o", "launch overrides (profiles, yml file, port, VM)"),
         k("E", "toggle JVM Eco mode (-Xmx256m, C1 fast startup)"),
         k("B", "force reactor pre-build & launch/restart"),
         k(
@@ -1112,7 +1145,7 @@ fn render_override(f: &mut Frame<'_>, full: Rect, app: &App) {
     let Some(draft) = &app.override_draft else {
         return;
     };
-    let area = centered(full, 78, 17);
+    let area = centered(full, 82, 19);
     f.render_widget(Clear, area);
 
     let active_tokens: Vec<String> = draft
@@ -1125,7 +1158,7 @@ fn render_override(f: &mut Frame<'_>, full: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     if draft.discovered_profiles.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  No application-<profile>.* files found; type profile names manually.",
+            "  No application-<profile>.* files found; type profile names or YML path manually.",
             Style::default().fg(DIM),
         )));
     } else {
@@ -1156,6 +1189,11 @@ fn render_override(f: &mut Frame<'_>, full: Rect, app: &App) {
         ("Server Port", &draft.port, "e.g. 8081 (--server.port)"),
         ("VM Options", &draft.vm_options, "e.g. -Xmx512m -Dfoo=bar"),
         ("Program Args", &draft.extra_args, "e.g. --debug"),
+        (
+            "Config File",
+            &draft.config_file,
+            "e.g. config/local.yml (--spring.config.additional-location)",
+        ),
     ];
     for (idx, (name, val, placeholder)) in fields.iter().enumerate() {
         let selected = draft.field == idx;
@@ -1191,6 +1229,88 @@ fn render_override(f: &mut Frame<'_>, full: Rect, app: &App) {
         )
         .border_style(Style::default().fg(ACCENT));
     f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_yml_picker(f: &mut Frame<'_>, full: Rect, app: &App) {
+    let Some(picker) = &app.yml_picker else {
+        return;
+    };
+    let area = centered(full, 86, 20);
+    f.render_widget(Clear, area);
+
+    let inner_w = area.width.saturating_sub(4) as usize;
+    let height = area.height.saturating_sub(2) as usize;
+    let offset = picker.selected.saturating_sub(height.saturating_sub(1));
+    let list: Vec<ListItem> = picker
+        .items
+        .iter()
+        .skip(offset)
+        .take(height)
+        .map(|cfg| {
+            let active = app.is_spring_config_active(picker.project_idx, cfg);
+            let check = if active { "✓ " } else { "  " };
+            let (tag, tag_color) = match &cfg.kind {
+                SpringConfigKind::Default => ("[default]".to_string(), DIM),
+                SpringConfigKind::Profile(p) => (format!("[profile: {p}]"), Color::Green),
+                SpringConfigKind::ConfigFile {
+                    profile: Some(p), ..
+                } => (format!("[yml + {p}]"), Color::Cyan),
+                SpringConfigKind::ConfigFile { profile: None, .. } => {
+                    ("[yml file]".to_string(), Color::Cyan)
+                }
+            };
+            let label_w = 32usize.min(inner_w.saturating_sub(16));
+            let tag_w = tag.chars().count() + 2;
+            let src_w = inner_w.saturating_sub(2 + label_w + tag_w);
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    check,
+                    if active {
+                        Style::default().fg(Color::Green).bold()
+                    } else {
+                        Style::default().fg(DIM)
+                    },
+                ),
+                Span::styled(
+                    format!("{:<width$}", truncate(&cfg.label, label_w), width = label_w),
+                    if active {
+                        Style::default().fg(PICKED).bold()
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(format!(" {tag} "), Style::default().fg(tag_color)),
+                Span::styled(truncate(&cfg.source, src_w), Style::default().fg(DIM)),
+            ]))
+        })
+        .collect();
+
+    let title = if picker.items.len() <= 1 {
+        format!(
+            " SELECT YML / PROFILE · {} (none found, press o for custom) ",
+            picker.project_name
+        )
+    } else {
+        format!(
+            " SELECT YML / PROFILE · {} ({} configs) ",
+            picker.project_name,
+            picker.items.len() - 1
+        )
+    };
+    let widget = List::new(list)
+        .block(
+            Block::bordered()
+                .title(title)
+                .title_bottom(
+                    " Enter select · R launch/restart · f fast-launch · B rebuild · o custom · Esc cancel ",
+                )
+                .border_style(Style::default().fg(ACCENT)),
+        )
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default();
+    state.select(Some(picker.selected.saturating_sub(offset)));
+    f.render_stateful_widget(widget, area, &mut state);
 }
 
 fn render_goto(f: &mut Frame<'_>, full: Rect, app: &App) {

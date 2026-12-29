@@ -1,9 +1,9 @@
 use crate::config::Config;
-use crate::model::{BuildTool, LaunchConfig, Origin, Project};
+use crate::model::{BuildTool, LaunchConfig, Origin, Project, SpringConfig, SpringConfigKind};
 use crate::progress::Reporter;
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::{DirEntry, WalkDir};
@@ -443,85 +443,308 @@ fn is_reactor_walk_skipped(e: &DirEntry) -> bool {
     !in_src && matches!(name, "build" | "out" | "dist" | "bin" | "obj" | "vendor")
 }
 
-/// Discover available Spring profiles from `application-<profile>.*`, `bootstrap-<profile>.*`,
-/// multi-document `on-profile` rules, and `<springProfile>` tags under `project_dir`.
-pub fn discover_spring_profiles(project_dir: &Path) -> Vec<String> {
-    let mut profiles: Vec<String> = Vec::new();
-    let mut push_prof = |raw: &str| {
-        for part in raw.split([',', '|', '&', '(', ')']) {
-            let clean = part
-                .trim()
-                .trim_matches(['"', '\'', '[', ']'])
-                .trim_start_matches('!')
-                .trim();
-            if !clean.is_empty()
-                && !clean.contains('$')
-                && !clean.contains('@')
-                && !clean.eq_ignore_ascii_case("default")
-                && clean
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-                && !profiles.iter().any(|p| p.eq_ignore_ascii_case(clean))
-            {
-                profiles.push(clean.to_string());
+const NON_CONFIG_RESOURCE_DIRS: &[&str] = &[
+    "static",
+    "templates",
+    "public",
+    "mapper",
+    "mappers",
+    "mybatis",
+    "meta-inf",
+    "db",
+    "sql",
+    "i18n",
+    "lua",
+    "banner",
+    "certs",
+    "fonts",
+    "images",
+    "img",
+    "assets",
+    "js",
+    "css",
+    "views",
+    "wsdl",
+    "xsd",
+    "proto",
+    "graphql",
+    "target",
+    "build",
+    "node_modules",
+];
+
+fn is_valid_profile_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains('$')
+        && !token.contains('@')
+        && !token.eq_ignore_ascii_case("default")
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn push_profile_tokens(raw: &str, out: &mut Vec<String>) {
+    for part in raw.split([',', '|', '&', '(', ')']) {
+        let clean = part
+            .trim()
+            .trim_matches(['"', '\'', '[', ']'])
+            .trim_start_matches('!')
+            .trim();
+        if is_valid_profile_token(clean) && !out.iter().any(|p| p.eq_ignore_ascii_case(clean)) {
+            out.push(clean.to_string());
+        }
+    }
+}
+
+fn is_config_ext(fname: &str) -> bool {
+    let lower = fname.to_lowercase();
+    lower.ends_with(".yml") || lower.ends_with(".yaml") || lower.ends_with(".properties")
+}
+
+fn is_yaml_ext(fname: &str) -> bool {
+    let lower = fname.to_lowercase();
+    lower.ends_with(".yml") || lower.ends_with(".yaml")
+}
+
+fn is_spring_base_config(fname: &str) -> bool {
+    matches!(
+        fname.to_lowercase().as_str(),
+        "application.yml"
+            | "application.yaml"
+            | "application.properties"
+            | "bootstrap.yml"
+            | "bootstrap.yaml"
+            | "bootstrap.properties"
+    )
+}
+
+fn extract_profile_from_config_filename(fname: &str) -> Option<String> {
+    let lower = fname.to_lowercase();
+    let rest_start = if lower.starts_with("application-") {
+        "application-".len()
+    } else if lower.starts_with("bootstrap-") {
+        "bootstrap-".len()
+    } else {
+        return None;
+    };
+    let rest = &fname[rest_start..];
+    let rest_lower = &lower[rest_start..];
+    for ext in [".yml", ".yaml", ".properties"] {
+        if rest_lower.ends_with(ext) {
+            let prof = &rest[..rest.len() - ext.len()];
+            if is_valid_profile_token(prof) {
+                return Some(prof.to_string());
             }
+        }
+    }
+    None
+}
+
+fn is_excluded_non_spring_config(fname: &str) -> bool {
+    let lower = fname.to_lowercase();
+    lower.starts_with("docker-compose")
+        || lower.starts_with("compose")
+        || lower.starts_with("logback")
+        || lower.starts_with("log4j")
+        || lower.starts_with("swagger")
+        || lower.starts_with("openapi")
+        || lower.starts_with("api-docs")
+        || lower.starts_with("redisson")
+        || lower.starts_with("ehcache")
+        || lower.starts_with("sharding")
+        || lower.starts_with("sentinel")
+        || lower.starts_with("skywalking")
+        || lower.starts_with("prometheus")
+        || lower.starts_with("k8s")
+        || lower.starts_with("kube")
+        || lower.starts_with("helm")
+        || lower.starts_with("values")
+        || lower.starts_with("messages")
+        || lower.starts_with("banner")
+        || lower.starts_with("hibernate")
+        || lower.starts_with("mybatis")
+        || matches!(
+            lower.as_str(),
+            "chart.yaml"
+                | "pnpm-lock.yaml"
+                | "git.properties"
+                | "build-info.properties"
+                | "junit-platform.properties"
+                | "quartz.properties"
+        )
+}
+
+fn rel_forward(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Extract `(default_active, all_profiles)` from a Spring YAML or `.properties` file.
+fn extract_spring_file_profiles(raw: &str, is_properties: bool) -> (Option<String>, Vec<String>) {
+    let mut default_active: Option<String> = None;
+    let mut profiles: Vec<String> = Vec::new();
+    let mut record = |key: &str, val: &str| {
+        if key == "spring.profiles.active" {
+            let mut active_tokens = Vec::new();
+            push_profile_tokens(val, &mut active_tokens);
+            if default_active.is_none() && !active_tokens.is_empty() {
+                default_active = Some(active_tokens.join(","));
+            }
+            for t in active_tokens {
+                if !profiles.iter().any(|p| p.eq_ignore_ascii_case(&t)) {
+                    profiles.push(t);
+                }
+            }
+        } else if matches!(
+            key,
+            "spring.config.activate.on-profile"
+                | "on-profile"
+                | "spring.profiles"
+                | "spring.profiles.include"
+        ) {
+            push_profile_tokens(val, &mut profiles);
         }
     };
 
-    let candidates = [
-        project_dir.join("src").join("main").join("resources"),
-        project_dir
-            .join("src")
-            .join("main")
-            .join("resources")
-            .join("config"),
-        project_dir.join("config"),
+    if is_properties {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) else {
+                continue;
+            };
+            record(k.trim(), v.trim());
+        }
+        return (default_active, profiles);
+    }
+
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    for line in raw.lines() {
+        let clean = strip_inline_comment(line);
+        let trimmed = clean.trim();
+        if trimmed == "---" {
+            stack.clear();
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let indent = clean
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| if c == '\t' { 2 } else { 1 })
+            .sum::<usize>();
+        let Some((raw_k, raw_v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let k = raw_k.trim().trim_matches(['"', '\'']);
+        if k.is_empty() {
+            continue;
+        }
+        while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+            stack.pop();
+        }
+        let v = raw_v.trim();
+        if v.is_empty() || v == "|" || v == ">" {
+            stack.push((indent, k.to_string()));
+            continue;
+        }
+        let full_key: String = stack
+            .iter()
+            .map(|(_, seg)| seg.as_str())
+            .chain(std::iter::once(k))
+            .collect::<Vec<_>>()
+            .join(".");
+        record(&full_key, v);
+    }
+    (default_active, profiles)
+}
+
+/// Discover switchable Spring Boot YAML/properties configurations and profiles for `project_dir`.
+///
+/// Always puts `SpringConfigKind::Default` at index 0, followed by:
+/// 1. Standard profile-backed files (`application-<profile>.*`, `bootstrap-<profile>.*`)
+/// 2. Custom / subdirectory `.yml`/`.yaml`/`.properties` files (loaded via
+///    `--spring.config.additional-location=file:<path>`)
+/// 3. Profile-only entries discovered from `on-profile`, `spring.profiles.active`, or `<springProfile>`.
+pub fn discover_spring_configs(project_dir: &Path) -> Vec<SpringConfig> {
+    let res_dir = project_dir.join("src").join("main").join("resources");
+    let res_config_dir = res_dir.join("config");
+    let root_config_dir = project_dir.join("config");
+    let std_dirs = [
+        res_dir.clone(),
+        res_config_dir.clone(),
+        root_config_dir.clone(),
         project_dir.to_path_buf(),
     ];
-    for dir in candidates.iter().filter(|d| d.is_dir()) {
+
+    let mut base_names: Vec<String> = Vec::new();
+    let mut base_rels: Vec<String> = Vec::new();
+    let mut default_active: Option<String> = None;
+
+    // profile_lower -> (canonical_name, filenames, rel_paths)
+    let mut std_profiles: HashMap<String, (String, Vec<String>, Vec<String>)> = HashMap::new();
+    // profile_lower -> (canonical_name, source_note)
+    let mut extra_profiles: HashMap<String, (String, String)> = HashMap::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut custom_files: Vec<(String, String, PathBuf, Option<String>)> = Vec::new();
+
+    for (dir_idx, dir) in std_dirs.iter().enumerate() {
+        if !dir.is_dir() {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(dir) else {
             continue;
         };
-        for entry in rd.flatten() {
-            let path = entry.path();
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
             if !path.is_file() {
                 continue;
             }
             let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            for prefix in ["application-", "bootstrap-"] {
-                if let Some(rest) = fname.strip_prefix(prefix) {
-                    for ext in [".yml", ".yaml", ".properties"] {
-                        if let Some(prof) = rest.strip_suffix(ext) {
-                            push_prof(prof);
-                        }
+            let rel = rel_forward(project_dir, &path);
+            let path_key = normalize_path_key(&path);
+
+            if is_spring_base_config(fname) {
+                seen_paths.insert(path_key);
+                if !base_names.iter().any(|n| n.eq_ignore_ascii_case(fname)) {
+                    base_names.push(fname.to_string());
+                }
+                base_rels.push(rel);
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    let is_props = fname.to_lowercase().ends_with(".properties");
+                    let (act, profs) = extract_spring_file_profiles(&raw, is_props);
+                    if default_active.is_none() {
+                        default_active = act;
+                    }
+                    for p in profs {
+                        extra_profiles
+                            .entry(p.to_lowercase())
+                            .or_insert_with(|| (p, format!("on-profile ({fname})")));
                     }
                 }
+                continue;
             }
-            if matches!(
-                fname,
-                "application.yml"
-                    | "application.yaml"
-                    | "bootstrap.yml"
-                    | "bootstrap.yaml"
-                    | "application.properties"
-                    | "bootstrap.properties"
-            ) && let Ok(raw) = fs::read_to_string(&path)
-            {
-                for line in raw.lines() {
-                    let trimmed = strip_inline_comment(line).trim();
-                    if let Some(rest) = trimmed
-                        .strip_prefix("on-profile:")
-                        .or_else(|| trimmed.strip_prefix("spring.config.activate.on-profile="))
-                        .or_else(|| trimmed.strip_prefix("spring.config.activate.on-profile:"))
-                        .or_else(|| trimmed.strip_prefix("spring.profiles.active="))
-                        .or_else(|| trimmed.strip_prefix("active:"))
-                    {
-                        push_prof(rest);
-                    }
+
+            if let Some(prof) = extract_profile_from_config_filename(fname) {
+                seen_paths.insert(path_key);
+                let entry = std_profiles
+                    .entry(prof.to_lowercase())
+                    .or_insert_with(|| (prof, Vec::new(), Vec::new()));
+                if !entry.1.iter().any(|n| n.eq_ignore_ascii_case(fname)) {
+                    entry.1.push(fname.to_string());
                 }
+                entry.2.push(rel);
+                continue;
             }
+
             if matches!(fname, "logback-spring.xml" | "logback.xml")
                 && let Ok(raw) = fs::read_to_string(&path)
             {
@@ -533,14 +756,179 @@ pub fn discover_spring_profiles(project_dir: &Path) -> Vec<String> {
                             if e.name().as_ref().eq_ignore_ascii_case("springProfile")
                                 && let Some(name) = attr(&e, "name")
                             {
-                                push_prof(&name);
+                                let mut profs = Vec::new();
+                                push_profile_tokens(&name, &mut profs);
+                                for p in profs {
+                                    extra_profiles.entry(p.to_lowercase()).or_insert_with(|| {
+                                        (p, format!("<springProfile> ({fname})"))
+                                    });
+                                }
                             }
                         }
                         Event::Eof => break,
                         _ => {}
                     }
                 }
+                continue;
             }
+
+            // Non-standard yml/properties inside `src/main/resources/config` or `<project>/config`
+            // (e.g. `config/local.yml`, `config/dev.yml`), or `application*`/`bootstrap*` variants
+            // like `application_dev.yml` / `application.local.yml` in any standard config dir.
+            let lower_fname = fname.to_lowercase();
+            let is_app_variant = is_config_ext(fname)
+                && (lower_fname.starts_with("application") || lower_fname.starts_with("bootstrap"));
+            if ((matches!(dir_idx, 1 | 2) && is_config_ext(fname)) || is_app_variant)
+                && !is_excluded_non_spring_config(fname)
+                && seen_paths.insert(path_key)
+            {
+                let label = if dir_idx == 0 || dir_idx == 1 {
+                    rel_forward(&res_dir, &path)
+                } else {
+                    rel.clone()
+                };
+                custom_files.push((label, rel, path, None));
+            }
+        }
+    }
+
+    // Walk subdirectories of `src/main/resources` and `<project>/config` (depth 1..=3)
+    // for environment-folder configs like `src/main/resources/dev/application.yml` or
+    // `src/main/resources/profiles/application-prod.yml`.
+    for (scan_root, label_base) in [
+        (res_dir.as_path(), res_dir.as_path()),
+        (root_config_dir.as_path(), project_dir),
+    ] {
+        if !scan_root.is_dir() {
+            continue;
+        }
+        let walker = WalkDir::new(scan_root)
+            .max_depth(4)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 || !e.file_type().is_dir() {
+                    return true;
+                }
+                let Some(name) = e.file_name().to_str() else {
+                    return false;
+                };
+                !name.starts_with('.')
+                    && !NON_CONFIG_RESOURCE_DIRS
+                        .iter()
+                        .any(|skip| skip.eq_ignore_ascii_case(name))
+            });
+        for entry in walker.filter_map(Result::ok) {
+            if entry.depth() < 2 || !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path().to_path_buf();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let is_app_or_boot = is_spring_base_config(fname)
+                || extract_profile_from_config_filename(fname).is_some();
+            if !(is_app_or_boot || (is_yaml_ext(fname) && !is_excluded_non_spring_config(fname))) {
+                continue;
+            }
+            let path_key = normalize_path_key(&path);
+            if !seen_paths.insert(path_key) {
+                continue;
+            }
+            let rel = rel_forward(project_dir, &path);
+            let label = rel_forward(label_base, &path);
+            let prof = extract_profile_from_config_filename(fname);
+            custom_files.push((label, rel, path, prof));
+        }
+    }
+
+    let mut out: Vec<SpringConfig> = Vec::new();
+    let default_label = match (base_names.first(), default_active.as_deref()) {
+        (Some(base), Some(act)) => format!("default ({base} -> {act})"),
+        (Some(base), None) => format!("default ({base})"),
+        (None, Some(act)) => format!("default (-> {act})"),
+        (None, None) => "default".to_string(),
+    };
+    let default_source = if base_rels.is_empty() {
+        "project / IDEA default".to_string()
+    } else {
+        base_rels.join(", ")
+    };
+    out.push(SpringConfig {
+        label: default_label,
+        source: default_source,
+        kind: SpringConfigKind::Default,
+    });
+
+    let mut std_entries: Vec<(String, String, Vec<String>, Vec<String>)> = std_profiles
+        .into_iter()
+        .map(|(k, (prof, mut files, rels))| {
+            files.sort_by(|a, b| {
+                let a_app = a.to_lowercase().starts_with("application-");
+                let b_app = b.to_lowercase().starts_with("application-");
+                b_app
+                    .cmp(&a_app)
+                    .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+            });
+            (k, prof, files, rels)
+        })
+        .collect();
+    std_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut covered_profiles: HashSet<String> = HashSet::new();
+    for (key, prof, files, rels) in std_entries {
+        covered_profiles.insert(key);
+        let label = match files.as_slice() {
+            [only] => only.clone(),
+            [first, rest @ ..] => format!("{first} (+{})", rest.join(", ")),
+            [] => prof.clone(),
+        };
+        out.push(SpringConfig {
+            label,
+            source: rels.join(", "),
+            kind: SpringConfigKind::Profile(prof),
+        });
+    }
+
+    custom_files.sort_by_key(|a| a.1.to_lowercase());
+    for (label, rel, path, profile) in custom_files {
+        out.push(SpringConfig {
+            label,
+            source: rel,
+            kind: SpringConfigKind::ConfigFile { path, profile },
+        });
+    }
+
+    let mut extra_entries: Vec<(String, String, String)> = extra_profiles
+        .into_iter()
+        .filter(|(k, _)| !covered_profiles.contains(k))
+        .map(|(k, (prof, src))| (k, prof, src))
+        .collect();
+    extra_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, prof, src) in extra_entries {
+        out.push(SpringConfig {
+            label: prof.clone(),
+            source: src,
+            kind: SpringConfigKind::Profile(prof),
+        });
+    }
+
+    out
+}
+
+/// Discover available Spring profiles from `application-<profile>.*`, `bootstrap-<profile>.*`,
+/// multi-document `on-profile` rules, and `<springProfile>` tags under `project_dir`.
+pub fn discover_spring_profiles(project_dir: &Path) -> Vec<String> {
+    let mut profiles: Vec<String> = Vec::new();
+    for cfg in discover_spring_configs(project_dir) {
+        match cfg.kind {
+            SpringConfigKind::Profile(p)
+            | SpringConfigKind::ConfigFile {
+                profile: Some(p), ..
+            } if !profiles.iter().any(|x| x.eq_ignore_ascii_case(&p)) => {
+                profiles.push(p);
+            }
+            _ => {}
         }
     }
     profiles.sort_by_key(|p| p.to_lowercase());

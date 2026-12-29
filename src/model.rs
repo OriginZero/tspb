@@ -70,18 +70,48 @@ pub struct LaunchConfig {
     pub origin: String,
 }
 
+/// A discovered Spring Boot YAML/properties configuration or profile for a module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpringConfigKind {
+    /// Use project / IDEA default configuration (clears YML/profile overrides).
+    Default,
+    /// Activate a standard Spring profile (`-Dspring-boot.run.profiles=<p>` /
+    /// `--spring.profiles.active=<p>`).
+    Profile(String),
+    /// Load a specific `.yml`/`.yaml`/`.properties` file via
+    /// `--spring.config.additional-location=file:<path>`, optionally also activating a profile.
+    ConfigFile {
+        path: PathBuf,
+        profile: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpringConfig {
+    pub label: String,
+    pub source: String,
+    pub kind: SpringConfigKind,
+}
+
 /// Non-destructive per-project launch parameter overrides configured inside the TUI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchOverride {
+    #[serde(default)]
     pub profiles: String,
+    #[serde(default)]
+    pub config_file: Option<PathBuf>,
+    #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
     pub vm_options: String,
+    #[serde(default)]
     pub extra_args: String,
 }
 
 impl LaunchOverride {
     pub fn is_empty(&self) -> bool {
         self.profiles.trim().is_empty()
+            && self.config_file.is_none()
             && self.port.is_none()
             && self.vm_options.trim().is_empty()
             && self.extra_args.trim().is_empty()
@@ -89,6 +119,13 @@ impl LaunchOverride {
 
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
+        if let Some(ref cfg_file) = self.config_file {
+            let short = cfg_file
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| cfg_file.display().to_string());
+            parts.push(format!("yml={short}"));
+        }
         if !self.profiles.trim().is_empty() {
             parts.push(format!("profile={}", self.profiles.trim()));
         }

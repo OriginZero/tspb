@@ -146,6 +146,8 @@ path/to/tspb.exe          # Windows；Linux/macOS 为 tspb
 | `--watch-seconds N` | `--launch` 的观察窗口，默认 90 秒；到时（或进程退出）停止进程树 |
 | `--detach` | `--launch` 结束时保留进程继续运行 |
 | `--jdk SUBSTRING` | 按名称强制指定 JDK，覆盖 pom 版本匹配 |
+| `--profile PROFILES` | 激活指定 Spring Profile（如 `dev` 或 `dev,local`） |
+| `--yml FILE` | 为 `--launch` 指定要切换的 YML 配置（如 `application-prod.yml` 或自定义 `.yml` 路径） |
 | `--init-config` / `--help` | 生成默认配置 / 查看帮助 |
 | `update` | 更新到最新 release（`--version TAG`、`--mirror URL`） |
 
@@ -296,7 +298,8 @@ scan roots: <本次索引的仓库根目录>
 | --- | --- |
 | `/` | 输入过滤词（输入期间方向键移动光标，`Enter` / `Esc` 结束） |
 | `Space` / `u` | 勾选 / 取消勾选多个模块以批量启动（`Enter`）、批量停止（`s`）或批量重启（`R`）；`u` 清空勾选 |
-| `o` | 打开无损 **启动参数覆盖弹窗**（自动发现 Spring Profile 芯片点选、临时端口、VM 参数、启动参数） |
+| `p` | 打开 **YML / Profile 配置切换弹窗**（自动发现 `application-*.yml`、`bootstrap-*.yml` 及自定义 `.yml` 文件）；`Enter` 仅选中，`R` / `f` / `B` 切换并立即启动/重启 |
+| `o` | 打开无损 **启动参数覆盖弹窗**（自动发现 Spring Profile 芯片点选、临时端口、VM 参数、启动参数、自定义配置文件路径） |
 | `E` | 一键开关 **JVM Eco 省内存快速启动模式**（`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`） |
 | `B` | 强制执行 Maven Reactor 上游重编译并启动/重启（绕过源码未改动智能跳过） |
 | `O` | 在默认浏览器中打开选中运行中服务的监听地址（`http://localhost:<port>`） |

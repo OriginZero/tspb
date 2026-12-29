@@ -299,6 +299,7 @@ fn tui_renders_every_mode_and_layout_without_panic() {
         Mode::JdkPicker,
         Mode::MavenPicker,
         Mode::ConfigPicker,
+        Mode::YmlPicker,
         Mode::Override,
         Mode::ConfirmStop,
         Mode::ConfirmQuit,
@@ -312,6 +313,32 @@ fn tui_renders_every_mode_and_layout_without_panic() {
                 y: 20,
                 selected: 0,
             });
+        } else if mode == Mode::YmlPicker {
+            app.yml_picker = Some(crate::app::YmlPickerState {
+                project_idx: 0,
+                project_name: "demo-app".into(),
+                items: vec![
+                    SpringConfig {
+                        label: "default (application.yml -> dev)".into(),
+                        source: "src/main/resources/application.yml".into(),
+                        kind: SpringConfigKind::Default,
+                    },
+                    SpringConfig {
+                        label: "application-prod.yml".into(),
+                        source: "src/main/resources/application-prod.yml".into(),
+                        kind: SpringConfigKind::Profile("prod".into()),
+                    },
+                    SpringConfig {
+                        label: "config/local.yml".into(),
+                        source: "config/local.yml".into(),
+                        kind: SpringConfigKind::ConfigFile {
+                            path: PathBuf::from("/work/demo-app/config/local.yml"),
+                            profile: None,
+                        },
+                    },
+                ],
+                selected: 1,
+            });
         } else if mode == Mode::Override {
             app.override_draft = Some(crate::app::OverrideDraft {
                 project_idx: 0,
@@ -321,12 +348,14 @@ fn tui_renders_every_mode_and_layout_without_panic() {
                 port: "8081".into(),
                 vm_options: "-Xmx512m".into(),
                 extra_args: "--debug".into(),
+                config_file: "config/local.yml".into(),
                 discovered_profiles: vec!["dev".into(), "local".into(), "prod".into()],
                 chip_cursor: 0,
             });
         }
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     }
+    app.yml_picker = None;
     app.override_draft = None;
     app.log_menu = None;
     app.mode = Mode::Normal;
@@ -4938,4 +4967,442 @@ fn f_key_maps_to_fast_launch_action() {
         ),
         Action::PageDown
     );
+}
+
+#[test]
+fn discover_spring_configs_finds_profiles_custom_ymls_and_ignores_non_spring_files() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("tspb-yml-disc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let svc = tmp.join("order-svc");
+    let res = svc.join("src/main/resources");
+    let env_qa = res.join("env/qa");
+    let cfg_dir = svc.join("config");
+    let mapper_dir = res.join("mapper");
+    fs::create_dir_all(&env_qa).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&mapper_dir).unwrap();
+
+    // application.yml declares default active profile `dev`, an unrelated `hikari.active: true`,
+    // and a multi-doc `on-profile: staging`.
+    fs::write(
+        res.join("application.yml"),
+        "spring:\n  profiles:\n    active: dev\nhikari:\n  active: true\n---\nspring:\n  config:\n    activate:\n      on-profile: staging\n",
+    )
+    .unwrap();
+    fs::write(res.join("application-dev.yml"), "server:\n  port: 8081\n").unwrap();
+    fs::write(res.join("bootstrap-dev.yml"), "spring:\n  cloud: {}\n").unwrap();
+    fs::write(res.join("application-prod.yml"), "server:\n  port: 8082\n").unwrap();
+    fs::write(res.join("application_stage.yml"), "server:\n  port: 8083\n").unwrap();
+    fs::write(env_qa.join("application.yml"), "server:\n  port: 8084\n").unwrap();
+    fs::write(cfg_dir.join("local.yml"), "server:\n  port: 8085\n").unwrap();
+    // Non-Spring files that MUST be ignored.
+    fs::write(svc.join("docker-compose.yml"), "services: {}\n").unwrap();
+    fs::write(cfg_dir.join("swagger.yml"), "openapi: 3.0.0\n").unwrap();
+    fs::write(mapper_dir.join("order.yml"), "sql: select 1\n").unwrap();
+
+    let configs = crate::scan::project::discover_spring_configs(&svc);
+    assert_eq!(configs[0].kind, SpringConfigKind::Default);
+    assert!(
+        configs[0].label.contains("application.yml -> dev"),
+        "expected default active profile in label: {:?}",
+        configs[0]
+    );
+
+    // `dev` groups application-dev.yml and bootstrap-dev.yml into one Profile entry.
+    let dev_cfg = configs
+        .iter()
+        .find(|c| c.kind == SpringConfigKind::Profile("dev".into()))
+        .expect("dev profile discovered");
+    assert!(
+        dev_cfg.label.contains("application-dev.yml")
+            && dev_cfg.label.contains("bootstrap-dev.yml"),
+        "expected grouped dev filenames: {:?}",
+        dev_cfg
+    );
+
+    assert!(
+        configs
+            .iter()
+            .any(|c| c.kind == SpringConfigKind::Profile("prod".into())),
+        "prod profile discovered: {configs:?}"
+    );
+    assert!(
+        configs
+            .iter()
+            .any(|c| c.kind == SpringConfigKind::Profile("staging".into())),
+        "staging on-profile discovered: {configs:?}"
+    );
+    assert!(
+        !configs
+            .iter()
+            .any(|c| c.kind == SpringConfigKind::Profile("true".into())),
+        "unrelated hikari.active: true must NOT become a Spring profile: {configs:?}"
+    );
+
+    // Custom / subdirectory yml files discovered as ConfigFile entries.
+    assert!(
+        configs.iter().any(|c| matches!(
+            &c.kind,
+            SpringConfigKind::ConfigFile { path, .. } if path == &cfg_dir.join("local.yml")
+        )),
+        "config/local.yml discovered: {configs:?}"
+    );
+    assert!(
+        configs.iter().any(|c| matches!(
+            &c.kind,
+            SpringConfigKind::ConfigFile { path, .. } if path == &env_qa.join("application.yml")
+        )),
+        "src/main/resources/env/qa/application.yml discovered: {configs:?}"
+    );
+    assert!(
+        configs.iter().any(|c| matches!(
+            &c.kind,
+            SpringConfigKind::ConfigFile { path, .. } if path == &res.join("application_stage.yml")
+        )),
+        "application_stage.yml discovered: {configs:?}"
+    );
+
+    // Non-Spring files excluded.
+    assert!(
+        !configs.iter().any(|c| c.source.contains("docker-compose")
+            || c.source.contains("swagger")
+            || c.source.contains("mapper")),
+        "non-Spring YAML files must be ignored: {configs:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn runner_passes_config_file_and_strips_conflicting_idea_and_global_profiles() {
+    let project = Project {
+        name: "order-svc".into(),
+        path: PathBuf::from("/work/order svc"),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("com.example.OrderApp".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![],
+        origin: Origin::Project,
+    };
+    let mut cfg = launch_config("OrderApp", "IDEA run configuration");
+    cfg.active_profiles = "dev".into();
+    cfg.vm_options = "-Xmx512m -Dspring.profiles.active=dev -Dfoo=bar".into();
+    cfg.program_args =
+        "--spring.profiles.active=dev --spring.config.location=file:/old.yml --debug".into();
+
+    let app_cfg = Config {
+        extra_args: vec![
+            "-Dspring-boot.run.profiles=legacy".into(),
+            "-Dcustom.flag=1".into(),
+        ],
+        ..Default::default()
+    };
+    let ov = LaunchOverride {
+        profiles: "prod".into(),
+        config_file: Some(PathBuf::from("/work/order svc/config/prod custom.yml")),
+        port: Some(9090),
+        vm_options: String::new(),
+        extra_args: String::new(),
+    };
+    let built = crate::runner::build_invocation_with_options(
+        &project,
+        &cfg,
+        None,
+        &app_cfg,
+        &crate::runner::LaunchOptions {
+            override_cfg: Some(&ov),
+            ..Default::default()
+        },
+    );
+
+    assert!(
+        built
+            .args
+            .contains(&"-Dspring-boot.run.profiles=prod".to_string()),
+        "override profile must be passed: {:?}",
+        built.args
+    );
+    assert!(
+        !built.args.iter().any(|a| a.contains("legacy")),
+        "stale global profile extra_arg must be stripped: {:?}",
+        built.args
+    );
+    let vm_arg = built
+        .args
+        .iter()
+        .find(|a| a.starts_with("-Dspring-boot.run.jvmArguments="))
+        .expect("jvmArguments present");
+    assert!(
+        !vm_arg.contains("spring.profiles.active=dev")
+            && vm_arg.contains("-Xmx512m")
+            && vm_arg.contains("-Dfoo=bar"),
+        "conflicting IDEA -Dspring.profiles.active stripped while keeping other VM opts: {vm_arg}"
+    );
+    let prog_arg = built
+        .args
+        .iter()
+        .find(|a| a.starts_with("-Dspring-boot.run.arguments="))
+        .expect("arguments present");
+    assert!(
+        !prog_arg.contains("spring.profiles.active=dev")
+            && !prog_arg.contains("old.yml")
+            && prog_arg.contains("--debug")
+            && prog_arg.contains("--server.port=9090")
+            && prog_arg.contains(
+                "\"--spring.config.additional-location=file:/work/order svc/config/prod custom.yml\""
+            ),
+        "expected quoted config_file, port, and stripped conflicts: {prog_arg}"
+    );
+    assert!(
+        built.args.contains(&"-Dcustom.flag=1".to_string()),
+        "unrelated extra_args preserved: {:?}",
+        built.args
+    );
+
+    // Gradle forwarding check.
+    let mut gradle_project = project.clone();
+    gradle_project.build = BuildTool::Gradle;
+    let built_gradle = crate::runner::build_invocation_with_options(
+        &gradle_project,
+        &cfg,
+        None,
+        &app_cfg,
+        &crate::runner::LaunchOptions {
+            override_cfg: Some(&ov),
+            ..Default::default()
+        },
+    );
+    let g_args = built_gradle
+        .args
+        .iter()
+        .find(|a| a.starts_with("--args="))
+        .expect("gradle --args present");
+    assert!(
+        g_args.contains("--spring.profiles.active=prod")
+            && g_args.contains(
+                "\"--spring.config.additional-location=file:/work/order svc/config/prod custom.yml\""
+            )
+            && g_args.contains("--server.port=9090"),
+        "expected gradle profile + config_file + port: {g_args}"
+    );
+}
+
+#[test]
+fn yml_picker_switches_config_preserves_port_and_launches_with_switched_yml() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("tspb-yml-picker-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let svc = tmp.join("yml-svc");
+    let res = svc.join("src/main/resources");
+    let cfg_dir = svc.join("config");
+    fs::create_dir_all(&res).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        res.join("application.yml"),
+        "spring:\n  application:\n    name: yml-svc\n",
+    )
+    .unwrap();
+    fs::write(res.join("application-dev.yml"), "server:\n  port: 8081\n").unwrap();
+    fs::write(res.join("application-prod.yml"), "server:\n  port: 8082\n").unwrap();
+    fs::write(cfg_dir.join("local.yml"), "server:\n  port: 8083\n").unwrap();
+
+    // Fake Maven executable that prints its arguments so we can verify end-to-end launch args.
+    let bin_dir = tmp.join("fake-mvn/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake_mvn = {
+        #[cfg(windows)]
+        {
+            let p = bin_dir.join("mvn.cmd");
+            fs::write(&p, "@echo off\r\necho ARGS=%*\r\n").unwrap();
+            p
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join("mvn");
+            fs::write(&p, "#!/bin/sh\necho \"ARGS=$*\"\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        }
+    };
+
+    let inv = Inventory {
+        jdks: vec![Jdk {
+            name: "temurin-17".into(),
+            home: tmp.clone(),
+            version: "17.0.9".into(),
+            java: tmp.join("java"),
+            origin: Origin::Env,
+        }],
+        mavens: vec![Maven {
+            name: "Fake Maven".into(),
+            home: tmp.join("fake-mvn"),
+            version: "3.9.6".into(),
+            executable: fake_mvn,
+            origin: Origin::Env,
+            wrapper: false,
+        }],
+        projects: vec![Project {
+            name: "yml-svc".into(),
+            path: svc.clone(),
+            build: BuildTool::Maven,
+            has_wrapper: false,
+            main_class: Some("com.example.YmlSvcApp".into()),
+            java_version: Some(17),
+            idea_jdk_name: None,
+            launch_configs: vec![launch_config("spring-boot:run", "auto")],
+            origin: Origin::Project,
+        }],
+        running: vec![],
+    };
+
+    let mut app = App::with_inventory(Config::default(), inv);
+    app.overrides.insert(
+        svc.clone(),
+        LaunchOverride {
+            port: Some(8099),
+            ..Default::default()
+        },
+    );
+
+    // Direct `p` maps to Action::YmlPicker; prefix `p` still maps to Action::PrevView.
+    assert_eq!(
+        event::translate(
+            key(KeyCode::Char('p'), KeyModifiers::NONE),
+            false,
+            false,
+            'b'
+        ),
+        Action::YmlPicker
+    );
+    assert_eq!(
+        event::translate(
+            key(KeyCode::Char('p'), KeyModifiers::NONE),
+            true,
+            false,
+            'b'
+        ),
+        Action::PrevView
+    );
+
+    // Open YmlPicker with `p`, select `application-prod.yml`, press Enter to apply.
+    app.handle(Action::Enter); // PANES -> ITEMS
+    app.handle(Action::YmlPicker);
+    assert_eq!(app.mode, Mode::YmlPicker);
+    let prod_idx = app
+        .yml_picker
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .position(|c| c.kind == SpringConfigKind::Profile("prod".into()))
+        .expect("prod item in YmlPicker");
+    app.yml_picker.as_mut().unwrap().selected = prod_idx;
+    app.handle(Action::Enter);
+    assert_eq!(app.mode, Mode::Normal);
+
+    let ov = app.overrides.get(&svc).expect("override present");
+    assert_eq!(ov.profiles, "prod");
+    assert_eq!(
+        ov.port,
+        Some(8099),
+        "switching yml must preserve existing port override"
+    );
+    let (yml_label, count, overridden) = app.current_yml_info().expect("yml info");
+    assert_eq!(yml_label, "application-prod.yml");
+    assert_eq!(count, 3);
+    assert!(overridden);
+
+    // Re-open YmlPicker, pick `config/local.yml`, and press `R` to switch & launch directly.
+    app.handle(Action::YmlPicker);
+    let local_idx = app
+        .yml_picker
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .position(|c| matches!(&c.kind, SpringConfigKind::ConfigFile { .. }))
+        .expect("config/local.yml item in YmlPicker");
+    app.yml_picker.as_mut().unwrap().selected = local_idx;
+    app.handle(Action::Restart); // `R` launches immediately
+    assert_eq!(app.mode, Mode::Normal);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        app.runner.poll();
+        if app
+            .runner
+            .managed
+            .values()
+            .all(|m| matches!(m.state, RunState::Exited | RunState::Failed))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let id = app
+        .runner
+        .managed
+        .keys()
+        .next()
+        .cloned()
+        .expect("managed run");
+    let logs = app.runner.logs_for(&id);
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("--spring.config.additional-location=file:")
+                && l.contains("config/local.yml")
+                && l.contains("--server.port=8099")),
+        "expected switched custom yml and preserved port in launched process output: {logs:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_resolve_yml_override_matches_discovered_and_custom_paths() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("tspb-cli-yml-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let svc = tmp.join("cli-svc");
+    let res = svc.join("src/main/resources");
+    let cfg_dir = svc.join("config");
+    fs::create_dir_all(&res).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(res.join("application-prod.yml"), "server:\n  port: 8082\n").unwrap();
+    fs::write(cfg_dir.join("local.yml"), "server:\n  port: 8085\n").unwrap();
+    let ext = tmp.join("external.yml");
+    fs::write(&ext, "server:\n  port: 8090\n").unwrap();
+
+    // Match discovered profile yml by filename.
+    let ov1 = crate::resolve_cli_yml_override(&svc, None, Some("application-prod.yml"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov1.profiles, "prod");
+    assert!(ov1.config_file.is_none());
+
+    // Match discovered custom yml by relative path.
+    let ov2 = crate::resolve_cli_yml_override(&svc, None, Some("config/local.yml"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov2.config_file, Some(cfg_dir.join("local.yml")));
+
+    // Match external absolute yml path combined with --profile.
+    let ov3 = crate::resolve_cli_yml_override(&svc, Some("dev"), Some(&ext.to_string_lossy()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov3.profiles, "dev");
+    assert_eq!(ov3.config_file, Some(ext));
+
+    // Missing yml returns an error mentioning available configs.
+    let err = crate::resolve_cli_yml_override(&svc, None, Some("nonexistent.yml")).unwrap_err();
+    assert!(
+        err.to_string().contains("application-prod.yml"),
+        "expected helpful error listing available configs: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

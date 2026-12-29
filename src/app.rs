@@ -52,6 +52,7 @@ pub enum Mode {
     JdkPicker,
     MavenPicker,
     ConfigPicker,
+    YmlPicker,
     Override,
     ConfirmStop,
     ConfirmQuit,
@@ -189,14 +190,23 @@ pub struct FileLogOverlay {
 }
 
 #[derive(Clone, Debug)]
+pub struct YmlPickerState {
+    pub project_idx: usize,
+    pub project_name: String,
+    pub items: Vec<SpringConfig>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct OverrideDraft {
     pub project_idx: usize,
     pub project_name: String,
-    pub field: usize, // 0 = profiles, 1 = port, 2 = vm_options, 3 = extra_args
+    pub field: usize, // 0 = profiles, 1 = port, 2 = vm_options, 3 = extra_args, 4 = config_file
     pub profiles: String,
     pub port: String,
     pub vm_options: String,
     pub extra_args: String,
+    pub config_file: String,
     pub discovered_profiles: Vec<String>,
     pub chip_cursor: usize,
 }
@@ -251,6 +261,8 @@ pub struct App {
     pub eco_mode: bool,
     pub overrides: HashMap<PathBuf, LaunchOverride>,
     pub override_draft: Option<OverrideDraft>,
+    pub yml_picker: Option<YmlPickerState>,
+    spring_configs_cache: RefCell<HashMap<PathBuf, Vec<SpringConfig>>>,
     pub marked_projects: HashSet<PathBuf>,
     pub detached_sessions: Vec<SessionRecord>,
     pub port_conflict: Option<PortConflict>,
@@ -355,6 +367,8 @@ impl App {
             eco_mode,
             overrides: HashMap::new(),
             override_draft: None,
+            yml_picker: None,
+            spring_configs_cache: RefCell::new(HashMap::new()),
             marked_projects: HashSet::new(),
             detached_sessions: Vec::new(),
             port_conflict: None,
@@ -887,6 +901,89 @@ impl App {
             .unwrap_or_else(|| "-".into())
     }
 
+    pub fn spring_configs_for(&self, pi: usize) -> Vec<SpringConfig> {
+        let Some(proj) = self.inv.projects.get(pi) else {
+            return Vec::new();
+        };
+        if let Some(cached) = self.spring_configs_cache.borrow().get(&proj.path) {
+            return cached.clone();
+        }
+        let discovered = crate::scan::project::discover_spring_configs(&proj.path);
+        self.spring_configs_cache
+            .borrow_mut()
+            .insert(proj.path.clone(), discovered.clone());
+        discovered
+    }
+
+    pub fn is_spring_config_active(&self, pi: usize, cfg: &SpringConfig) -> bool {
+        let Some(proj) = self.inv.projects.get(pi) else {
+            return false;
+        };
+        let ov = self.overrides.get(&proj.path);
+        let ov_prof = ov.map(|o| o.profiles.trim()).unwrap_or("");
+        let ov_file = ov.and_then(|o| o.config_file.as_deref());
+        match &cfg.kind {
+            SpringConfigKind::Default => ov_prof.is_empty() && ov_file.is_none(),
+            SpringConfigKind::Profile(p) => ov_file.is_none() && ov_prof.eq_ignore_ascii_case(p),
+            SpringConfigKind::ConfigFile { path, .. } => ov_file.is_some_and(|f| {
+                f == path.as_path()
+                    || f.to_string_lossy()
+                        .replace('\\', "/")
+                        .eq_ignore_ascii_case(&path.to_string_lossy().replace('\\', "/"))
+            }),
+        }
+    }
+
+    /// Returns `(active_label, discovered_count, is_overridden)` for the currently selected project.
+    pub fn current_yml_info(&self) -> Option<(String, usize, bool)> {
+        let pi = self.current_row().and_then(|r| match r.kind {
+            RowKind::App {
+                project: Some(i), ..
+            } => Some(i),
+            _ => None,
+        })?;
+        let proj = self.inv.projects.get(pi)?;
+        let configs = self.spring_configs_for(pi);
+        let count = configs.len().saturating_sub(1);
+        let ov = self.overrides.get(&proj.path);
+        if let Some(o) = ov {
+            if let Some(ref cfg_file) = o.config_file {
+                let label = configs
+                    .iter()
+                    .find(|c| self.is_spring_config_active(pi, c))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_else(|| {
+                        cfg_file
+                            .strip_prefix(&proj.path)
+                            .unwrap_or(cfg_file)
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    });
+                return Some((label, count, true));
+            }
+            if !o.profiles.trim().is_empty() {
+                let label = configs
+                    .iter()
+                    .find(|c| self.is_spring_config_active(pi, c))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_else(|| o.profiles.trim().to_string());
+                return Some((label, count, true));
+            }
+        }
+        let idea_prof = self
+            .config_of(pi)
+            .map(|c| c.active_profiles.trim())
+            .filter(|s| !s.is_empty());
+        if let Some(p) = idea_prof {
+            return Some((p.to_string(), count, false));
+        }
+        let default_label = configs
+            .first()
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| "default".to_string());
+        Some((default_label, count, false))
+    }
+
     pub fn find_log_file_for_row(&self, row: &Row) -> Option<PathBuf> {
         let (project, pid) = match row.kind {
             RowKind::App { project, pid } => (project, pid),
@@ -1239,6 +1336,7 @@ impl App {
             Mode::Goto => self.handle_goto(action),
             Mode::Help => self.handle_help(action),
             Mode::JdkPicker | Mode::MavenPicker | Mode::ConfigPicker => self.handle_picker(action),
+            Mode::YmlPicker => self.handle_yml_picker(action),
             Mode::Override => self.handle_override(action),
             Mode::ConfirmStop | Mode::ConfirmQuit | Mode::ConfirmKillPort => {
                 self.handle_confirm(action)
@@ -1478,6 +1576,7 @@ impl App {
                     self.message = "only one launch configuration for this project".into();
                 }
             }
+            Action::YmlPicker => self.open_yml_picker(),
             Action::NextConfig => {
                 let n = self.current_config_count();
                 if n > 1
@@ -1595,11 +1694,11 @@ impl App {
         };
         match action {
             Action::NextConfig | Action::Move(1) => {
-                draft.field = (draft.field + 1) % 4;
+                draft.field = (draft.field + 1) % 5;
                 self.override_draft = Some(draft);
             }
             Action::Move(-1) => {
-                draft.field = (draft.field + 3) % 4;
+                draft.field = (draft.field + 4) % 5;
                 self.override_draft = Some(draft);
             }
             Action::MoveHorizontal(d)
@@ -1621,7 +1720,8 @@ impl App {
                         }
                     }
                     2 => draft.vm_options.push(c),
-                    _ => draft.extra_args.push(c),
+                    3 => draft.extra_args.push(c),
+                    _ => draft.config_file.push(c),
                 }
                 self.override_draft = Some(draft);
             }
@@ -1636,8 +1736,11 @@ impl App {
                     2 => {
                         draft.vm_options.pop();
                     }
-                    _ => {
+                    3 => {
                         draft.extra_args.pop();
+                    }
+                    _ => {
+                        draft.config_file.pop();
                     }
                 }
                 self.override_draft = Some(draft);
@@ -1647,27 +1750,49 @@ impl App {
                     0 => draft.profiles.is_empty(),
                     1 => draft.port.is_empty(),
                     2 => draft.vm_options.is_empty(),
-                    _ => draft.extra_args.is_empty(),
+                    3 => draft.extra_args.is_empty(),
+                    _ => draft.config_file.is_empty(),
                 };
                 if cur_empty {
                     draft.profiles.clear();
                     draft.port.clear();
                     draft.vm_options.clear();
                     draft.extra_args.clear();
+                    draft.config_file.clear();
                 } else {
                     match draft.field {
                         0 => draft.profiles.clear(),
                         1 => draft.port.clear(),
                         2 => draft.vm_options.clear(),
-                        _ => draft.extra_args.clear(),
+                        3 => draft.extra_args.clear(),
+                        _ => draft.config_file.clear(),
                     }
                 }
                 self.override_draft = Some(draft);
             }
             Action::Enter => {
                 let port = draft.port.trim().parse::<u16>().ok().filter(|&p| p > 0);
+                let cfg_raw = draft.config_file.trim();
+                let config_file = if cfg_raw.is_empty() {
+                    None
+                } else {
+                    let raw_path = PathBuf::from(cfg_raw);
+                    if let Some(proj) = self.inv.projects.get(draft.project_idx)
+                        && raw_path.is_relative()
+                    {
+                        let joined = proj.path.join(&raw_path);
+                        if joined.is_file() {
+                            Some(joined)
+                        } else {
+                            Some(raw_path)
+                        }
+                    } else {
+                        Some(raw_path)
+                    }
+                };
                 let ov = LaunchOverride {
                     profiles: draft.profiles.trim().to_string(),
+                    config_file,
                     port,
                     vm_options: draft.vm_options.trim().to_string(),
                     extra_args: draft.extra_args.trim().to_string(),
@@ -1689,6 +1814,148 @@ impl App {
             }
             _ => {
                 self.override_draft = Some(draft);
+            }
+        }
+    }
+
+    fn open_yml_picker(&mut self) {
+        let Some(pi) = self.current_row().and_then(|r| match r.kind {
+            RowKind::App {
+                project: Some(i), ..
+            } => Some(i),
+            _ => None,
+        }) else {
+            self.message = "select a project first to switch yml config".into();
+            return;
+        };
+        let proj = &self.inv.projects[pi];
+        let items = crate::scan::project::discover_spring_configs(&proj.path);
+        self.spring_configs_cache
+            .borrow_mut()
+            .insert(proj.path.clone(), items.clone());
+        let selected = items
+            .iter()
+            .position(|c| self.is_spring_config_active(pi, c))
+            .unwrap_or(0);
+        self.yml_picker = Some(YmlPickerState {
+            project_idx: pi,
+            project_name: proj.name.clone(),
+            items,
+            selected,
+        });
+        self.mode = Mode::YmlPicker;
+    }
+
+    pub fn apply_spring_config(&mut self, pi: usize, chosen: &SpringConfig) {
+        let Some(proj) = self.inv.projects.get(pi) else {
+            return;
+        };
+        let mut ov = self.overrides.get(&proj.path).cloned().unwrap_or_default();
+        match &chosen.kind {
+            SpringConfigKind::Default => {
+                ov.profiles.clear();
+                ov.config_file = None;
+            }
+            SpringConfigKind::Profile(p) => {
+                ov.profiles = p.clone();
+                ov.config_file = None;
+            }
+            SpringConfigKind::ConfigFile { path, profile } => {
+                ov.config_file = Some(path.clone());
+                ov.profiles = profile.clone().unwrap_or_default();
+            }
+        }
+        let proj_name = proj.name.clone();
+        if ov.is_empty() {
+            self.overrides.remove(&proj.path);
+            self.message = format!("yml for {proj_name} -> {} (default)", chosen.label);
+        } else {
+            self.overrides.insert(proj.path.clone(), ov);
+            self.message = format!(
+                "yml for {proj_name} -> {} · Enter launch, R restart",
+                chosen.label
+            );
+        }
+        self.rebuild_rows();
+    }
+
+    fn launch_after_yml_pick(&mut self, pi: usize, force_build: bool, skip_build: bool) {
+        if let Some(Row {
+            kind: RowKind::App { pid: Some(pid), .. },
+            ..
+        }) = self.current_row()
+            && self.runner.find_by_pid(*pid).is_none()
+        {
+            self.message = "yml saved · externally started process - stop it first (s)".into();
+            return;
+        }
+        let path = self.inv.projects[pi].path.clone();
+        if let Some(m) = self.runner.find_by_project(&path)
+            && matches!(m.state, RunState::Starting | RunState::Running)
+        {
+            let id = m.id.clone();
+            let _ = self.stop_managed(&id);
+        }
+        if let Err(e) = self.launch_project_with_mode(pi, force_build, skip_build) {
+            self.message = format!("launch failed: {e:#}");
+        }
+    }
+
+    fn handle_yml_picker(&mut self, action: Action) {
+        let Some(mut picker) = self.yml_picker.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let n = picker.items.len();
+        match action {
+            Action::Move(d) => {
+                picker.selected = clamp_move(picker.selected, d, n);
+                self.yml_picker = Some(picker);
+            }
+            Action::PageDown => {
+                picker.selected = clamp_move(picker.selected, 8, n);
+                self.yml_picker = Some(picker);
+            }
+            Action::PageUp => {
+                picker.selected = clamp_move(picker.selected, -8, n);
+                self.yml_picker = Some(picker);
+            }
+            Action::Home => {
+                picker.selected = 0;
+                self.yml_picker = Some(picker);
+            }
+            Action::End => {
+                picker.selected = n.saturating_sub(1);
+                self.yml_picker = Some(picker);
+            }
+            Action::Enter => {
+                if let Some(chosen) = picker.items.get(picker.selected) {
+                    self.apply_spring_config(picker.project_idx, chosen);
+                }
+                self.mode = Mode::Normal;
+            }
+            Action::Restart | Action::FastLaunch | Action::ForceBuildLaunch => {
+                let pi = picker.project_idx;
+                if let Some(chosen) = picker.items.get(picker.selected) {
+                    self.apply_spring_config(pi, chosen);
+                }
+                self.mode = Mode::Normal;
+                let (force_build, skip_build) = match action {
+                    Action::ForceBuildLaunch => (true, false),
+                    Action::FastLaunch => (false, true),
+                    _ => (false, !self.cfg.build_on_launch),
+                };
+                self.launch_after_yml_pick(pi, force_build, skip_build);
+            }
+            Action::OverrideModal => {
+                self.mode = Mode::Normal;
+                self.open_override_modal();
+            }
+            Action::Esc => {
+                self.mode = Mode::Normal;
+            }
+            _ => {
+                self.yml_picker = Some(picker);
             }
         }
     }
@@ -2653,20 +2920,25 @@ impl App {
                 } else {
                     ""
                 };
+                let yml_tag = override_cfg
+                    .as_ref()
+                    .filter(|o| o.config_file.is_some() || !o.profiles.trim().is_empty())
+                    .map(|o| format!(" [{}]", o.summary()))
+                    .unwrap_or_default();
                 self.message = if is_building && skip_build && !force_build {
                     format!(
-                        "classes missing, building deps for {}{} with {} ({}) · live log below",
-                        project.name, eco_tag, jdk.name, jdk.version
+                        "classes missing, building deps for {}{}{} with {} ({}) · live log below",
+                        project.name, yml_tag, eco_tag, jdk.name, jdk.version
                     )
                 } else if is_building {
                     format!(
-                        "building deps for {}{} with {} ({}) · live log below",
-                        project.name, eco_tag, jdk.name, jdk.version
+                        "building deps for {}{}{} with {} ({}) · live log below",
+                        project.name, yml_tag, eco_tag, jdk.name, jdk.version
                     )
                 } else {
                     format!(
-                        "launched {}{}{} with {} ({}) · log is live",
-                        project.name, eco_tag, build_tag, jdk.name, jdk.version
+                        "launched {}{}{}{} with {} ({}) · log is live",
+                        project.name, yml_tag, eco_tag, build_tag, jdk.name, jdk.version
                     )
                 };
                 self.request_process_refresh();
@@ -2887,6 +3159,16 @@ impl App {
         let proj = &self.inv.projects[pi];
         let existing = self.overrides.get(&proj.path).cloned().unwrap_or_default();
         let discovered_profiles = crate::scan::project::discover_spring_profiles(&proj.path);
+        let config_file = existing
+            .config_file
+            .as_ref()
+            .map(|p| {
+                p.strip_prefix(&proj.path)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .unwrap_or_default();
         self.override_draft = Some(OverrideDraft {
             project_idx: pi,
             project_name: proj.name.clone(),
@@ -2895,6 +3177,7 @@ impl App {
             port: existing.port.map(|p| p.to_string()).unwrap_or_default(),
             vm_options: existing.vm_options,
             extra_args: existing.extra_args,
+            config_file,
             discovered_profiles,
             chip_cursor: 0,
         });
@@ -3027,6 +3310,7 @@ impl App {
             Ok(Ok(inv)) => {
                 self.rescan_rx = None;
                 self.log_file_cache.borrow_mut().clear();
+                self.spring_configs_cache.borrow_mut().clear();
                 self.inv = inv;
                 self.active_jdk = self.active_jdk.min(self.inv.jdks.len().saturating_sub(1));
                 self.active_maven = self
@@ -3049,6 +3333,7 @@ impl App {
 
     pub fn refresh_all(&mut self) {
         self.log_file_cache.borrow_mut().clear();
+        self.spring_configs_cache.borrow_mut().clear();
         match scan::collect(&self.cfg) {
             Ok(inv) => {
                 self.inv = inv;

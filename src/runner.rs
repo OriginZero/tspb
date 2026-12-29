@@ -775,14 +775,28 @@ pub(crate) fn build_invocation_with_options(
     };
 
     let ov = opts.override_cfg;
-    let profiles = ov
-        .map(|o| o.profiles.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.active_profiles.trim());
+    let ov_profiles = ov.map(|o| o.profiles.trim()).filter(|s| !s.is_empty());
+    let ov_config_file = ov.and_then(|o| o.config_file.as_deref());
+    let profiles = ov_profiles.unwrap_or_else(|| cfg.active_profiles.trim());
 
     let mut vm_tokens: Vec<String> = Vec::new();
     if !cfg.vm_options.trim().is_empty() {
-        vm_tokens.push(cfg.vm_options.trim().to_string());
+        let mut strip_prefixes: Vec<&str> = Vec::new();
+        if ov_profiles.is_some() {
+            strip_prefixes.push("-Dspring.profiles.active=");
+        }
+        if ov_config_file.is_some() {
+            strip_prefixes.push("-Dspring.config.additional-location=");
+            strip_prefixes.push("-Dspring.config.location=");
+        }
+        let base_vm = if strip_prefixes.is_empty() {
+            cfg.vm_options.trim().to_string()
+        } else {
+            strip_flag_tokens(&cfg.vm_options, &strip_prefixes)
+        };
+        if !base_vm.is_empty() {
+            vm_tokens.push(base_vm);
+        }
     }
     if let Some(o) = ov
         && !o.vm_options.trim().is_empty()
@@ -808,9 +822,27 @@ pub(crate) fn build_invocation_with_options(
 
     let mut arg_tokens: Vec<String> = Vec::new();
     if !cfg.program_args.trim().is_empty() {
-        arg_tokens.push(cfg.program_args.trim().to_string());
+        let mut strip_prefixes: Vec<&str> = Vec::new();
+        if ov_profiles.is_some() {
+            strip_prefixes.push("--spring.profiles.active=");
+        }
+        if ov_config_file.is_some() {
+            strip_prefixes.push("--spring.config.additional-location=");
+            strip_prefixes.push("--spring.config.location=");
+        }
+        let base_args = if strip_prefixes.is_empty() {
+            cfg.program_args.trim().to_string()
+        } else {
+            strip_flag_tokens(&cfg.program_args, &strip_prefixes)
+        };
+        if !base_args.is_empty() {
+            arg_tokens.push(base_args);
+        }
     }
     if let Some(o) = ov {
+        if let Some(cfg_path) = o.config_file.as_deref() {
+            arg_tokens.push(format_spring_config_arg(cfg_path, &project.path));
+        }
         if let Some(port) = o.port {
             arg_tokens.push(format!("--server.port={port}"));
         }
@@ -884,12 +916,82 @@ pub(crate) fn build_invocation_with_options(
             }
         }
     }
-    args.extend(app_cfg.extra_args.iter().cloned());
+    for extra in &app_cfg.extra_args {
+        let lower = extra.to_lowercase();
+        if ov_profiles.is_some()
+            && (lower.starts_with("-dspring-boot.run.profiles=")
+                || lower.starts_with("--spring.profiles.active=")
+                || lower.starts_with("-dspring.profiles.active="))
+        {
+            continue;
+        }
+        if ov_config_file.is_some()
+            && (lower.starts_with("--spring.config.additional-location=")
+                || lower.starts_with("--spring.config.location=")
+                || lower.starts_with("-dspring.config.additional-location=")
+                || lower.starts_with("-dspring.config.location="))
+        {
+            continue;
+        }
+        args.push(extra.clone());
+    }
     BuiltInvocation {
         program,
         args,
         gradle_jvm_opts,
     }
+}
+
+fn format_spring_config_arg(config_file: &Path, project_dir: &Path) -> String {
+    let resolved = if config_file.is_relative() {
+        project_dir.join(config_file)
+    } else {
+        config_file.to_path_buf()
+    };
+    let normalized = resolved.to_string_lossy().replace('\\', "/");
+    let flag = format!("--spring.config.additional-location=file:{normalized}");
+    if flag.chars().any(char::is_whitespace) {
+        format!("\"{}\"", flag.replace('"', "\\\""))
+    } else {
+        flag
+    }
+}
+
+fn strip_flag_tokens(raw: &str, prefixes: &[&str]) -> String {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                cur.push(ch);
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    let lower_prefixes: Vec<String> = prefixes.iter().map(|p| p.to_lowercase()).collect();
+    tokens
+        .into_iter()
+        .filter(|tok| {
+            let unquoted = tok.trim_matches(['"', '\'']).to_lowercase();
+            !lower_prefixes.iter().any(|p| unquoted.starts_with(p))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn gradle_excludes_task(extra_args: &[String], task: &str) -> bool {

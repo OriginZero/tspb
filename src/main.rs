@@ -110,6 +110,21 @@ fn main() -> Result<()> {
     };
 
     let mut app = app::App::from_inventory(cfg, inv);
+    if let Some(prof) = arg_value(&args, "--profile") {
+        let trimmed = prof.trim().to_string();
+        if !trimmed.is_empty() {
+            for p in &app.inv.projects {
+                app.overrides.insert(
+                    p.path.clone(),
+                    model::LaunchOverride {
+                        profiles: trimmed.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
+            app.rebuild_rows();
+        }
+    }
     let result = run_loop(&mut terminal, &mut app);
 
     // Always restore the terminal, even if the loop returned an error.
@@ -257,8 +272,20 @@ fn launch_cli(mut cfg: config::Config, args: &[String], pattern: &str) -> Result
 
     let pi = hits[0];
     let p = app.inv.projects[pi].clone();
+    let cli_profile = arg_value(args, "--profile");
+    let cli_yml = arg_value(args, "--yml").or_else(|| arg_value(args, "--config-file"));
+    if let Some(ov) = resolve_cli_yml_override(&p.path, cli_profile.as_deref(), cli_yml.as_deref())?
+    {
+        app.overrides.insert(p.path.clone(), ov);
+    }
+    let ov_summary = app
+        .overrides
+        .get(&p.path)
+        .filter(|o| !o.is_empty())
+        .map(|o| format!(" | override={}", o.summary()))
+        .unwrap_or_default();
     println!(
-        "project: {} | main={:?} | build={} | configs={}",
+        "project: {} | main={:?} | build={} | configs={}{}",
         p.name,
         p.main_class,
         p.build.label(),
@@ -266,7 +293,8 @@ fn launch_cli(mut cfg: config::Config, args: &[String], pattern: &str) -> Result
             .iter()
             .map(|c| c.name.clone())
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", "),
+        ov_summary
     );
     println!("cwd: {}", p.path.display());
     println!("jdk: {} | maven: {}", app.jdk_label(), app.maven_label());
@@ -488,6 +516,11 @@ fn print_scan(cfg: &config::Config) -> Result<()> {
             p.main_class.as_deref().unwrap_or("auto"),
             p.has_wrapper
         );
+        let ymls = scan::project::discover_spring_configs(&p.path);
+        if ymls.len() > 1 {
+            let names: Vec<&str> = ymls.iter().skip(1).map(|c| c.label.as_str()).collect();
+            println!("      yml/profiles: {}", names.join(", "));
+        }
     }
 
     println!("\n-- RUNNING SPRING BOOT APPS --");
@@ -542,6 +575,8 @@ fn print_cli_help() {
          --eco                     enable low-memory fast-boot JVM preset (-Xmx256m, C1 JIT)\n  \
          --max-depth N             project scan depth (default 6)\n  \
          --jdk SUBSTRING           force a JDK by name (overrides pom version matching)\n  \
+         --profile PROFILES        activate Spring profile(s) (e.g. dev or dev,local)\n  \
+         --yml FILE                select a discovered YML config (e.g. application-prod.yml) or path for --launch\n  \
          --watch-seconds N         log window for --launch (default 90)\n  \
          --detach                  keep the --launch process running on exit\n\
          \nUPDATE:\n  \
@@ -562,4 +597,62 @@ fn print_cli_help() {
          \nConfig: {}",
         config::Config::path().display()
     );
+}
+
+pub(crate) fn resolve_cli_yml_override(
+    project_dir: &std::path::Path,
+    profile_arg: Option<&str>,
+    yml_arg: Option<&str>,
+) -> Result<Option<model::LaunchOverride>> {
+    let mut ov = model::LaunchOverride::default();
+    if let Some(raw_yml) = yml_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = raw_yml.replace('\\', "/");
+        let configs = scan::project::discover_spring_configs(project_dir);
+        let matched = configs.iter().find(|c| {
+            c.label.eq_ignore_ascii_case(&normalized)
+                || c.source.eq_ignore_ascii_case(&normalized)
+                || c.source
+                    .split(',')
+                    .any(|s| s.trim().eq_ignore_ascii_case(&normalized))
+                || matches!(&c.kind, model::SpringConfigKind::Profile(p) if p.eq_ignore_ascii_case(&normalized))
+                || matches!(&c.kind, model::SpringConfigKind::ConfigFile { path, .. }
+                    if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(&normalized)))
+        });
+        if let Some(cfg) = matched {
+            match &cfg.kind {
+                model::SpringConfigKind::Default => {}
+                model::SpringConfigKind::Profile(p) => ov.profiles = p.clone(),
+                model::SpringConfigKind::ConfigFile { path, profile } => {
+                    ov.config_file = Some(path.clone());
+                    if let Some(p) = profile {
+                        ov.profiles = p.clone();
+                    }
+                }
+            }
+        } else {
+            let p = PathBuf::from(raw_yml);
+            let candidate = if p.is_relative() {
+                let in_proj = project_dir.join(&p);
+                if in_proj.is_file() { in_proj } else { p }
+            } else {
+                p
+            };
+            if !candidate.is_file() {
+                let available: Vec<&str> =
+                    configs.iter().skip(1).map(|c| c.label.as_str()).collect();
+                if available.is_empty() {
+                    bail!("yml config file not found: {raw_yml}");
+                }
+                bail!(
+                    "yml config '{raw_yml}' not found (available: {})",
+                    available.join(", ")
+                );
+            }
+            ov.config_file = Some(candidate);
+        }
+    }
+    if let Some(prof) = profile_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        ov.profiles = prof.to_string();
+    }
+    Ok((!ov.is_empty()).then_some(ov))
 }

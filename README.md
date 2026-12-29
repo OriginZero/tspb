@@ -146,6 +146,8 @@ Toolchain: `rust-toolchain.toml` only pins the `stable` channel and the `rustfmt
 | `--watch-seconds N` | Observation window for `--launch`, default 90s; the process tree is stopped when it elapses or the app exits |
 | `--detach` | Keep the `--launch` process running on exit |
 | `--jdk SUBSTRING` | Force a JDK by name, overriding pom version matching |
+| `--profile PROFILES` | Activate Spring profile(s) (e.g. `dev` or `dev,local`) |
+| `--yml FILE` | Select a discovered YML config (e.g. `application-prod.yml`) or custom file path for `--launch` |
 | `--init-config` / `--help` | Write a default config / show help |
 | `update` | Replace this binary with a release (`--version TAG`, `--mirror URL`) |
 
@@ -296,7 +298,8 @@ Press the prefix, release it, then press a key — that key belongs to the TUI a
 | --- | --- |
 | `/` | Type a filter (arrow keys move the caret, `Enter` / `Esc` finishes) |
 | `Space` / `u` | Mark / unmark multiple projects for batch start (`Enter`), batch stop (`s`) or batch restart (`R`); `u` clears marks |
-| `o` | Open non-destructive **Launch Overrides** (auto-discovered Spring profile chips, server port, VM options, program args) |
+| `p` | Open the **YML / Profile Config Picker** (`application-*.yml`, `bootstrap-*.yml`, custom `.yml` files); `Enter` selects, `R` / `f` / `B` switches and launches/restarts immediately |
+| `o` | Open non-destructive **Launch Overrides** (auto-discovered Spring profile chips, server port, VM options, program args, custom config file) |
 | `E` | Toggle **JVM Eco Mode** (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 -XX:MaxMetaspaceSize=192m`) |
 | `B` | Force a fresh Maven reactor pre-build and launch / restart (bypasses smart unchanged-source skip) |
 | `O` | Open the selected running service (`http://localhost:<port>`) in the default browser |
