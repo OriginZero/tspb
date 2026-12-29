@@ -12,7 +12,7 @@
 
 ![tspb 主界面](docs/images/tspb.png)
 
-> 截图：左侧 WORKSPACES 视图、中间 ITEMS（工具链列表）、下方 DETAIL 与实时 LIVE LOG，底部状态栏给出当前层键位。
+> 截图：顶部 `@仓库名` 与 `[1] Services` / `[2] Running` 标签、上方 SERVICES 服务列表、单行工具链/主类上下文条、下方实时 LIVE LOG，以及底部当前焦点快捷键提示。
 
 ## 定位：省内存的「启动 + 看日志」工具
 
@@ -172,20 +172,20 @@ tspb --launch your-start-module --watch-seconds 180
 
 `tspb mcp` 通过标准 **MCP over stdio（JSON-RPC 2.0）** 暴露本地 Spring Boot 运行时，让 Claude Code、Cursor、Antigravity 等 AI Agent 直接发现模块、切换 Profile、启动/重启/停止服务并拉取去噪后的日志与报错根因，无需引入守护进程。
 
-在 MCP 客户端配置中添加：
+在 MCP 客户端配置中添加（默认自动读取启动目录 `cwd` 所在仓库，**无需写死路径**）：
 
 ```json
 {
   "mcpServers": {
     "tspb": {
       "command": "tspb",
-      "args": ["mcp", "--root", "/path/to/your-spring-repo"]
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-> 默认在 MCP 会话断开时 **detach 保活**（已启动服务继续运行，且实时写入 `sessions.toml`，随时打开 `tspb` TUI 即可接管查看实时日志）；若希望随会话结束自动停服，可追加 `--stop-on-exit`。
+> 若客户端在全局主目录启动且 `cwd` 不在项目内，AI Agent 也可在调用工具时动态传入可选参数 `root` 切换到目标仓库（或按需在 `args` 里加 `--root /path/to/repo` 固定根目录）。默认在 MCP 会话断开时 **detach 保活**（已启动服务继续运行，且实时写入 `sessions.toml`，随时打开 `tspb` TUI 即可接管查看实时日志）；若希望随会话结束自动停服，可追加 `--stop-on-exit`。
 
 暴露的工具与资源：
 

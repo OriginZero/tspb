@@ -12,7 +12,7 @@ The interaction model follows modern TUI conventions (`lazygit`, `k9s`, `process
 
 ![tspb UI](docs/images/tspb.png)
 
-> Screenshot: WORKSPACES on the left, ITEMS (toolchains) in the middle, DETAIL and the live LIVE LOG below, current-layer key hints in the status bar.
+> Screenshot: header with `@repo` and `[1] Services` / `[2] Running` tabs, SERVICES table on top, single-line toolchain/main-class context strip, live colorized LIVE LOG below, and context-sensitive footer shortcuts.
 
 ## Scope: a low-memory "start it and watch the log" tool
 
@@ -172,20 +172,20 @@ On failure, `--launch` also prints a `diagnosis` block that picks the real root 
 
 `tspb mcp` exposes a standard **MCP over stdio (JSON-RPC 2.0)** server so AI coding agents (Claude Code, Cursor, Antigravity, etc.) can discover modules, switch profiles, start/restart/stop services, and read filtered plain-text logs with root-cause diagnosis — with zero daemon overhead.
 
-Add to your MCP client configuration:
+Add to your MCP client configuration (auto-detects the repository enclosing `cwd` by default — **no hardcoded path required**):
 
 ```json
 {
   "mcpServers": {
     "tspb": {
       "command": "tspb",
-      "args": ["mcp", "--root", "/path/to/your-spring-repo"]
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-> By default, disconnecting the MCP client **detaches** running services (persisting live console logs in `sessions.toml` so opening the `tspb` TUI immediately attaches to them). Pass `--stop-on-exit` to stop all MCP-launched services on disconnect.
+> If a GUI client starts the MCP server outside the project directory, AI agents can pass an optional `root` argument on any tool call to switch repositories on the fly (or pin a fixed default with `--root /path/to/repo`). By default, disconnecting the MCP client **detaches** running services (persisting live console logs in `sessions.toml` so opening the `tspb` TUI immediately attaches to them). Pass `--stop-on-exit` to stop all MCP-launched services on disconnect.
 
 Exposed tools & resources:
 

@@ -206,7 +206,7 @@ impl McpServer {
                 "name": "tspb",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "tspb manages Spring Boot services in this repository: call list_services first to discover launchable modules, profiles, and running PIDs; use start_service / restart_service / stop_service to control lifecycles; use get_logs to read filtered plain-text logs with stack traces."
+            "instructions": "tspb manages Spring Boot services in the current repository (auto-detected from cwd by default; pass optional `root` on any tool if targeting another repository path): call list_services first to discover launchable modules, profiles, and running PIDs; use start_service / restart_service / stop_service to control lifecycles; use get_logs to read filtered plain-text logs with stack traces."
         }))
     }
 
@@ -219,6 +219,10 @@ impl McpServer {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "root": {
+                                "type": "string",
+                                "description": "Optional repository directory path. Defaults to the current working directory (cwd); pass this only if targeting a different repository."
+                            },
                             "running_only": {
                                 "type": "boolean",
                                 "description": "When true, return only currently running, starting, or failed services."
@@ -239,6 +243,10 @@ impl McpServer {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "root": {
+                                "type": "string",
+                                "description": "Optional repository directory path (defaults to cwd)."
+                            },
                             "service": {
                                 "type": "string",
                                 "description": "Service module name, main class, or path substring (exact name wins)."
@@ -305,6 +313,10 @@ impl McpServer {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "root": {
+                                "type": "string",
+                                "description": "Optional repository directory path (defaults to cwd)."
+                            },
                             "service": {
                                 "type": "string",
                                 "description": "Service module name, main class, or path substring."
@@ -371,6 +383,10 @@ impl McpServer {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "root": {
+                                "type": "string",
+                                "description": "Optional repository directory path (defaults to cwd)."
+                            },
                             "service": {
                                 "type": "string",
                                 "description": "Service module name, main class, or path substring to stop."
@@ -395,6 +411,10 @@ impl McpServer {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "root": {
+                                "type": "string",
+                                "description": "Optional repository directory path (defaults to cwd)."
+                            },
                             "service": {
                                 "type": "string",
                                 "description": "Service module name, main class, or path substring."
@@ -436,6 +456,10 @@ impl McpServer {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "root": {
+                                "type": "string",
+                                "description": "Optional repository directory path (defaults to cwd)."
+                            },
                             "service": {
                                 "type": "string",
                                 "description": "Service module name that failed with a port conflict."
@@ -466,7 +490,12 @@ impl McpServer {
                     "description": "Re-scan the repository for JDKs, Mavens, Spring Boot modules, IDEA run configurations, and running Java processes.",
                     "inputSchema": {
                         "type": "object",
-                        "properties": {},
+                        "properties": {
+                            "root": {
+                                "type": "string",
+                                "description": "Optional repository directory path to switch to and scan (defaults to current root / cwd)."
+                            }
+                        },
                         "additionalProperties": false
                     },
                     "annotations": {
@@ -489,15 +518,18 @@ impl McpServer {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        let outcome = match name {
-            "list_services" => self.tool_list_services(&args),
-            "start_service" => self.tool_start_or_restart(&args, false),
-            "restart_service" => self.tool_start_or_restart(&args, true),
-            "stop_service" => self.tool_stop_service(&args),
-            "get_logs" => self.tool_get_logs(&args),
-            "resolve_port_conflict" => self.tool_resolve_port_conflict(&args),
-            "rescan_workspace" => self.tool_rescan_workspace(),
-            _ => return Err((-32601, format!("Unknown tool: {name}"))),
+        let outcome = match self.ensure_root_from_args(&args) {
+            Err(e) => Err(e),
+            Ok(()) => match name {
+                "list_services" => self.tool_list_services(&args),
+                "start_service" => self.tool_start_or_restart(&args, false),
+                "restart_service" => self.tool_start_or_restart(&args, true),
+                "stop_service" => self.tool_stop_service(&args),
+                "get_logs" => self.tool_get_logs(&args),
+                "resolve_port_conflict" => self.tool_resolve_port_conflict(&args),
+                "rescan_workspace" => self.tool_rescan_workspace(),
+                _ => return Err((-32601, format!("Unknown tool: {name}"))),
+            },
         };
 
         Ok(match outcome {
@@ -1178,6 +1210,33 @@ impl McpServer {
     }
 
     // ---------------------------------------------------------------- internal helpers
+
+    /// Switch active scan root on demand when a tool call supplies `root`.
+    /// No-ops if `root` is omitted or already matches the active repository root.
+    fn ensure_root_from_args(&mut self, args: &Value) -> std::result::Result<(), String> {
+        let Some(raw) = args
+            .get("root")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let path = PathBuf::from(raw);
+        if !path.is_dir() {
+            return Err(format!("root directory does not exist: {raw}"));
+        }
+        let resolved = scan::project::locate_repo_root(&path);
+        if self.cfg.effective_root() == resolved && !self.cfg.scan_roots.is_empty() {
+            return Ok(());
+        }
+        self.cfg.scan_roots = vec![resolved];
+        self.cfg.strict_roots = true;
+        let inv = scan::collect(&self.cfg).map_err(|e| format!("scanning root '{raw}': {e:#}"))?;
+        self.inv = inv;
+        self.reload_detached_sessions();
+        Ok(())
+    }
 
     fn refresh_runtime_state(&mut self) {
         self.runner.poll();

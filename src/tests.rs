@@ -6122,3 +6122,82 @@ fn mcp_failed_launch_returns_diagnosis_and_port_conflict() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn mcp_dynamic_root_switches_workspace_on_demand() {
+    use crate::mcp::{McpOptions, McpServer};
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let tmp = std::env::temp_dir().join(format!("tspb-mcp-root-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("my-spring-repo");
+    let svc = repo.join("billing-start");
+    fs::create_dir_all(svc.join("src/main/java/com/example")).unwrap();
+    fs::write(
+        repo.join("pom.xml"),
+        "<project><modules><module>billing-start</module></modules></project>",
+    )
+    .unwrap();
+    fs::write(
+        svc.join("pom.xml"),
+        "<project><artifactId>billing-start</artifactId><dependencies><dependency>\
+         <groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter</artifactId>\
+         </dependency></dependencies></project>",
+    )
+    .unwrap();
+    fs::write(
+        svc.join("src/main/java/com/example/BillingApplication.java"),
+        "package com.example;\n@SpringBootApplication\npublic class BillingApplication {}\n",
+    )
+    .unwrap();
+
+    // Start server with an empty inventory (simulating global launch outside the repo).
+    let mut server = McpServer::with_inventory(
+        Config::default(),
+        Inventory::default(),
+        tmp.join("sessions.toml"),
+        McpOptions::default(),
+    );
+
+    // Passing optional `root` dynamically switches to the target repo and discovers `billing-start`.
+    let raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_services",
+                    "arguments": { "root": svc.to_string_lossy() }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let envelope: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(envelope["result"]["isError"], false);
+    let payload: Value =
+        serde_json::from_str(envelope["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["services"][0]["name"], "billing-start");
+
+    // Nonexistent root returns a clean domain error (isError: true).
+    let bad = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_services",
+                    "arguments": { "root": tmp.join("does-not-exist").to_string_lossy() }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let bad_env: Value = serde_json::from_str(&bad).unwrap();
+    assert_eq!(bad_env["result"]["isError"], true);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
