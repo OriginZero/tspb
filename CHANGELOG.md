@@ -4,6 +4,21 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-29
+
+### Added
+
+- **Built-in MCP Server (`tspb mcp`) for AI Agents.**
+  Added a zero-daemon, zero-tokio **MCP over stdio (JSON-RPC 2.0)** server so AI coding agents (Claude Code, Cursor, Antigravity, etc.) can inspect modules, switch profiles/YMLs, start/restart/stop Spring Boot services, resolve port conflicts, and read ANSI-stripped logs with severity filtering (`all`/`warn`/`error`, preserving stack traces) and root-cause `diagnosis`.
+  - Exposes 7 tools (`list_services`, `start_service`, `restart_service`, `stop_service`, `get_logs`, `resolve_port_conflict`, `rescan_workspace`) and 2 read-only resources (`tspb://workspace`, `tspb://services/{name}/logs`).
+  - Auto-detects the enclosing repository from `cwd` with zero hardcoded paths (`"args": ["mcp"]`), while supporting an optional `root` argument on every tool (or `--root` flag) to switch workspaces dynamically.
+  - Persists live session logs to `sessions.toml` on launch so services launched via MCP stay detached by default (`--stop-on-exit` optional) and seamlessly share live console logs with the `tspb` TUI.
+
+### Changed
+
+- **Updated UI screenshot and streamlined READMEs.**
+  Replaced `docs/images/tspb.png` with the v0.6+ dual-pane TUI screenshot and condensed `README.md` and `README.zh-CN.md` to focus on installation, everyday usage, and MCP setup.
+
 ## [0.6.1] - 2026-12-29
 
 ### Changed
