@@ -149,6 +149,7 @@ impl Runner {
         maven: Option<&Maven>,
         app_cfg: &AppConfig,
     ) -> Result<String> {
+        let build_mode = app_cfg.effective_build_mode();
         self.launch_with_options(
             project,
             cfg,
@@ -158,8 +159,8 @@ impl Runner {
             LaunchOptions {
                 override_cfg: None,
                 eco_mode: app_cfg.eco_mode,
-                force_build: false,
-                skip_build: !app_cfg.build_on_launch,
+                force_build: build_mode == crate::config::BuildMode::Always,
+                skip_build: build_mode == crate::config::BuildMode::Skip,
             },
         )
     }
@@ -737,6 +738,7 @@ pub(crate) fn build_invocation(
     maven: Option<&Maven>,
     app_cfg: &AppConfig,
 ) -> (PathBuf, Vec<String>) {
+    let build_mode = app_cfg.effective_build_mode();
     let built = build_invocation_with_options(
         project,
         cfg,
@@ -745,8 +747,8 @@ pub(crate) fn build_invocation(
         &LaunchOptions {
             override_cfg: None,
             eco_mode: app_cfg.eco_mode,
-            force_build: false,
-            skip_build: !app_cfg.build_on_launch,
+            force_build: build_mode == crate::config::BuildMode::Always,
+            skip_build: build_mode == crate::config::BuildMode::Skip,
         },
     );
     (built.program, built.args)

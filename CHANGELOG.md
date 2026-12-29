@@ -4,6 +4,23 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-29
+
+### Changed
+
+- **Redesigned TUI interaction model for lower cognitive load (`lazygit` / `k9s` / `process-compose` style).**
+  Removed the empty-focus `PANES` layer and tmux-style `Ctrl+b` prefix chord: `tspb` now opens directly focused on the **Services** list so `j/k` and `Enter` work immediately. Replaced the 4-panel layout (permanent 26-column `WORKSPACES` sidebar + `DETAIL` box) with a clean dual-pane layout (**Services** + **Live Log**, switchable between `Stacked` and `Split` layouts) with `[1] Services` / `[2] Running` header tabs, a 1-line context summary strip, `Tab` pane switching, and `z` zoom.
+- **Consolidated ~45 scattered keys into ~10 core keys + `x` Context Action Palette + `c` Unified Run Configuration Drawer.**
+  - **Services core keys**: `j/k`, `Enter` (start / focus running log), `s` stop, `r` restart, `p` Quick Profile/YML Switcher, `c` Unified Run Configuration Drawer, `x` (or `:`) Context Action Palette, `/` inline filter, `Space` multi-select mark.
+  - **Live Log core keys** (`less`/`vim` aligned): `j/k` scroll, `g`/`G` top/tail (`FOLLOW`), `/` search + `n`/`N` jump, `L` severity filter, `[`/`]` error jump, `v`/`y`/`Y` copy, `c` clear, `Enter` blank separator line, `S` export, plus right-click menu.
+  - **Unified Run Configuration Drawer (`c`)**: merges JDK, Maven, IDEA run config, Profile/YML, custom config file, port override, `build_mode`, Eco mode, VM options, and program args into one dialog with a live effective command preview.
+  - **Searchable Context Action Palette (`x` / `:`)**: collects all secondary/power actions (force rebuild, fast no-build launch, open in browser, toggle Eco, cycle build mode, toggle Stacked/Split layout, export log, rescan, stop all) and automatically pins port-conflict resolution (`Kill port :N & Retry`) at the top on `BindException` failures.
+  - **One-screen Help (`?`)**: fits the entire keymap cleanly on a single screen without scrolling.
+- **Unified service list & intuitive status labels.**
+  Deduplicated running services and projects into a single Services table (no duplicate `RUNNING` / `PROJECTS` entries or toolchain clutter in the daily list) and replaced Kanban terminology (`DONE`/`WORKING`/`BLOCKED`) with intuitive lifecycle labels (`RUN` / `BUILD` / `BOOT` / `FAIL` / `STOP` / `EXIT`).
+- **Unified build strategy (`build_mode` / `--build`).**
+  Consolidated `build_on_launch` and `build_reactor_deps` into `build_mode = "auto" | "skip" | "always"` (and `--build auto|skip|always`), while keeping full backward compatibility with legacy `config.toml` keys (`build_on_launch`, `build_reactor_deps`, `prefix`) and `--no-build` / `--no-build-deps`.
+
 ## [0.5.1] - 2026-12-29
 
 ### Fixed

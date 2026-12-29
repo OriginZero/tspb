@@ -1,5 +1,7 @@
-use crate::app::{App, Focus, Layer, Mode, StatusFilter};
-use crate::config::Config;
+use crate::app::{
+    App, ConfigDraft, Focus, LayoutMode, Mode, PaletteActionKind, ProfilePickerState,
+};
+use crate::config::{BuildMode, Config};
 use crate::event::{self, Action};
 use crate::model::*;
 use crate::progress::{Reporter, STAGE_PROJECTS, ScanProgress};
@@ -103,32 +105,55 @@ fn test_app() -> App {
 }
 
 #[test]
-fn prefix_reserves_exactly_one_key() {
-    let kb = key(KeyCode::Char('b'), KeyModifiers::CONTROL);
-    assert_eq!(event::translate(kb, false, false, 'b'), Action::Prefix);
-
-    let q = key(KeyCode::Char('q'), KeyModifiers::NONE);
+fn core_keymap_is_flat_and_consistent() {
     assert_eq!(
-        event::translate(q.clone(), true, false, 'b'),
+        event::translate(key(KeyCode::Tab, KeyModifiers::NONE), false),
+        Action::SwitchPane
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char('1'), KeyModifiers::NONE), false),
+        Action::ViewTab(0)
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char('2'), KeyModifiers::NONE), false),
+        Action::ViewTab(1)
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char('x'), KeyModifiers::NONE), false),
+        Action::Palette
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char(':'), KeyModifiers::NONE), false),
+        Action::Palette
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char('p'), KeyModifiers::NONE), false),
+        Action::ProfilePicker
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char('c'), KeyModifiers::NONE), false),
+        Action::ConfigOrClear
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char('z'), KeyModifiers::NONE), false),
+        Action::Zoom
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char('q'), KeyModifiers::NONE), false),
         Action::Quit(false)
     );
-    assert_eq!(event::translate(q, false, false, 'b'), Action::Quit(false));
-
-    let ctrl_q = key(KeyCode::Char('Q'), KeyModifiers::CONTROL);
-    assert_eq!(event::translate(ctrl_q, false, false, 'b'), Action::None);
-
-    let prefix_help = key(KeyCode::Char('?'), KeyModifiers::NONE);
     assert_eq!(
-        event::translate(prefix_help.clone(), true, false, 'b'),
+        event::translate(key(KeyCode::Char('Q'), KeyModifiers::SHIFT), false),
+        Action::Quit(true)
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char('?'), KeyModifiers::NONE), false),
         Action::Help
     );
     assert_eq!(
-        event::translate(prefix_help, false, false, 'b'),
-        Action::Help
+        event::translate(key(KeyCode::Char('c'), KeyModifiers::CONTROL), true),
+        Action::Quit(false)
     );
-
-    assert_eq!(event::parse_prefix("ctrl+a"), 'a');
-    assert_eq!(event::parse_prefix("^g"), 'g');
 }
 
 #[test]
@@ -149,75 +174,29 @@ fn key_up_and_auto_repeat_never_fire_a_second_action() {
     };
 
     assert_eq!(
-        event::translate(keyup('j', KeyModifiers::NONE), false, false, 'b'),
+        event::translate(keyup('j', KeyModifiers::NONE), false),
         Action::Ignored
     );
     assert_eq!(
-        event::translate(repeat('j', KeyModifiers::NONE), false, false, 'b'),
+        event::translate(repeat('j', KeyModifiers::NONE), false),
         Action::Ignored
     );
 
     // Win32 sends Press + Release (and enhanced terminals add Repeat): the full
-    // sequence for one tap must move the cursor exactly once.
+    // sequence for one tap must move the cursor exactly once right after startup.
     let mut app = test_app();
-    assert_eq!(app.layer, Layer::Panes);
-    assert!(app.hover.is_none(), "startup must not select any window");
-    // Enter ITEMS first: in PANES a `j` only picks a window, it does not move rows.
-    app.handle(Action::Enter);
-    assert_eq!(app.layer, Layer::Content);
+    assert_eq!(app.focus, Focus::Services);
     let start = app.selected;
     app.handle(event::translate(
         key(KeyCode::Char('j'), KeyModifiers::NONE),
         false,
-        false,
-        'b',
     ));
-    app.handle(event::translate(
-        keyup('j', KeyModifiers::NONE),
-        false,
-        false,
-        'b',
-    ));
-    app.handle(event::translate(
-        repeat('j', KeyModifiers::NONE),
-        false,
-        false,
-        'b',
-    ));
+    app.handle(event::translate(keyup('j', KeyModifiers::NONE), false));
+    app.handle(event::translate(repeat('j', KeyModifiers::NONE), false));
     assert_eq!(
         app.selected,
         start + 1,
         "one physical keystroke must move exactly once"
-    );
-
-    // Releasing ctrl+b must not consume the prefix it just opened.
-    app.handle(event::translate(
-        key(KeyCode::Char('b'), KeyModifiers::CONTROL),
-        false,
-        false,
-        'b',
-    ));
-    assert!(app.prefix_active);
-    app.handle(event::translate(
-        keyup('b', KeyModifiers::CONTROL),
-        true,
-        false,
-        'b',
-    ));
-    assert!(
-        app.prefix_active,
-        "key-up must not eat the pending prefix chord"
-    );
-    app.handle(event::translate(
-        key(KeyCode::Char('?'), KeyModifiers::NONE),
-        true,
-        false,
-        'b',
-    ));
-    assert_eq!(
-        app.mode,
-        Mode::Help,
-        "the next real press still uses prefix"
     );
 
     // Filter editing must not receive a duplicate character either.
@@ -226,64 +205,35 @@ fn key_up_and_auto_repeat_never_fire_a_second_action() {
     edit.filter.clear();
     edit.handle(event::translate(
         key(KeyCode::Char('s'), KeyModifiers::NONE),
-        false,
         true,
-        'b',
     ));
-    edit.handle(event::translate(
-        keyup('s', KeyModifiers::NONE),
-        false,
-        true,
-        'b',
-    ));
+    edit.handle(event::translate(keyup('s', KeyModifiers::NONE), true));
     assert_eq!(edit.filter, "s", "key-up must not type a second character");
 }
 
 #[test]
-fn direct_keys_and_status_filters() {
+fn direct_keys_and_run_state_markers() {
     assert_eq!(
-        event::translate(
-            key(KeyCode::Char('j'), KeyModifiers::NONE),
-            false,
-            false,
-            'b'
-        ),
-        Action::Vim('j')
+        event::translate(key(KeyCode::Char('j'), KeyModifiers::NONE), false),
+        Action::Move(1)
     );
     assert_eq!(
-        event::translate(
-            key(KeyCode::Char('k'), KeyModifiers::NONE),
-            false,
-            false,
-            'b'
-        ),
-        Action::Vim('k')
+        event::translate(key(KeyCode::Char('k'), KeyModifiers::NONE), false),
+        Action::Move(-1)
     );
     assert_eq!(
-        event::translate(key(KeyCode::Down, KeyModifiers::NONE), false, false, 'b'),
-        Action::Vim('j'),
-        "arrow keys share the Vim layer semantics"
+        event::translate(key(KeyCode::Down, KeyModifiers::NONE), false),
+        Action::Move(1)
     );
     assert_eq!(
-        event::translate(key(KeyCode::Left, KeyModifiers::NONE), false, false, 'b'),
-        Action::Vim('h')
+        event::translate(key(KeyCode::Left, KeyModifiers::NONE), false),
+        Action::MoveHorizontal(-1)
     );
-    for (c, expected) in [
-        ('w', StatusFilter::Working),
-        ('b', StatusFilter::Blocked),
-        ('i', StatusFilter::Idle),
-        ('d', StatusFilter::Done),
-    ] {
-        assert_eq!(
-            event::translate(key(KeyCode::Char(c), KeyModifiers::NONE), false, false, 'b'),
-            Action::StatusFilter(c)
-        );
-        assert_eq!(StatusFilter::from_key(c), Some(expected));
-    }
-    assert!(StatusFilter::Done.matches(RunState::Running));
-    assert!(StatusFilter::Working.matches(RunState::Starting));
-    assert!(StatusFilter::Blocked.matches(RunState::Failed));
-    assert!(StatusFilter::Idle.matches(RunState::Exited));
+    assert_eq!(RunState::Running.marker(), "RUN");
+    assert_eq!(RunState::Starting.marker(), "BOOT");
+    assert_eq!(RunState::Failed.marker(), "FAIL");
+    assert_eq!(RunState::Idle.marker(), "STOP");
+    assert_eq!(RunState::Exited.marker(), "EXIT");
 }
 
 #[test]
@@ -294,13 +244,10 @@ fn tui_renders_every_mode_and_layout_without_panic() {
         Mode::Normal,
         Mode::Filter,
         Mode::LogSearch,
+        Mode::ProfilePicker,
+        Mode::ConfigDrawer,
+        Mode::ActionPalette,
         Mode::Help,
-        Mode::Goto,
-        Mode::JdkPicker,
-        Mode::MavenPicker,
-        Mode::ConfigPicker,
-        Mode::YmlPicker,
-        Mode::Override,
         Mode::ConfirmStop,
         Mode::ConfirmQuit,
         Mode::ConfirmKillPort,
@@ -313,8 +260,8 @@ fn tui_renders_every_mode_and_layout_without_panic() {
                 y: 20,
                 selected: 0,
             });
-        } else if mode == Mode::YmlPicker {
-            app.yml_picker = Some(crate::app::YmlPickerState {
+        } else if mode == Mode::ProfilePicker {
+            app.profile_picker = Some(ProfilePickerState {
                 project_idx: 0,
                 project_name: "demo-app".into(),
                 items: vec![
@@ -339,35 +286,42 @@ fn tui_renders_every_mode_and_layout_without_panic() {
                 ],
                 selected: 1,
             });
-        } else if mode == Mode::Override {
-            app.override_draft = Some(crate::app::OverrideDraft {
+        } else if mode == Mode::ConfigDrawer {
+            app.config_draft = Some(ConfigDraft {
                 project_idx: 0,
                 project_name: "demo-app".into(),
                 field: 0,
                 profiles: "dev".into(),
+                config_file: "config/local.yml".into(),
                 port: "8081".into(),
+                jdk_choice: None,
+                maven_idx: 0,
+                config_idx: 0,
+                build_mode: BuildMode::Auto,
+                eco_mode: false,
                 vm_options: "-Xmx512m".into(),
                 extra_args: "--debug".into(),
-                config_file: "config/local.yml".into(),
                 discovered_profiles: vec!["dev".into(), "local".into(), "prod".into()],
                 chip_cursor: 0,
             });
         }
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     }
-    app.yml_picker = None;
-    app.override_draft = None;
+    app.profile_picker = None;
+    app.config_draft = None;
     app.log_menu = None;
     app.mode = Mode::Normal;
-    for (zoom, sidebar, log) in [
-        (Some(Focus::Log), false, true),
-        (Some(Focus::Sidebar), true, false),
-        (Some(Focus::List), false, false),
-        (None, true, true),
+    for (focus, layout, zoom) in [
+        (Focus::Services, LayoutMode::Stacked, false),
+        (Focus::Log, LayoutMode::Stacked, false),
+        (Focus::Services, LayoutMode::Split, false),
+        (Focus::Log, LayoutMode::Split, false),
+        (Focus::Services, LayoutMode::Stacked, true),
+        (Focus::Log, LayoutMode::Stacked, true),
     ] {
+        app.focus = focus;
+        app.layout = layout;
         app.zoom = zoom;
-        app.show_sidebar = sidebar;
-        app.show_log = log;
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     }
     // Tiny terminal must not underflow any layout calculation.
@@ -376,55 +330,81 @@ fn tui_renders_every_mode_and_layout_without_panic() {
 }
 
 #[test]
-fn state_machine_navigation_filters_and_pickers() {
+fn state_machine_navigation_tabs_config_drawer_and_palette() {
     let mut app = test_app();
-    assert!(!app.rows.is_empty());
-    app.handle(Action::Enter); // PANES -> CONTENT/ITEMS
-
-    let start = app.selected;
+    assert_eq!(app.focus, Focus::Services);
+    assert_eq!(app.view, View::Services);
     assert_eq!(
-        app.rows[start].group, "PROJECTS",
-        "cursor should open on the first launchable item"
+        app.rows.len(),
+        2,
+        "unified Services list deduplicates running demo-app + gradle-app"
     );
+
+    // Direct j/k works immediately on startup without entering any layer.
+    assert_eq!(app.selected, 0);
     app.handle(Action::Move(1));
-    assert_eq!(app.selected, start + 1);
+    assert_eq!(app.selected, 1);
     app.handle(Action::Home);
     assert_eq!(app.selected, 0);
 
-    app.handle(Action::View(2));
-    assert_eq!(app.view, View::Projects);
-    assert!(app.rows.iter().all(|r| r.group == "PROJECTS"));
+    // Tab 2 shows only running/active services; Tab 1 returns to all services.
+    app.handle(Action::ViewTab(1));
+    assert_eq!(app.view, View::Running);
+    assert_eq!(app.rows.len(), 1);
+    assert_eq!(app.rows[0].state, RunState::Running);
+    app.handle(Action::ViewTab(0));
+    assert_eq!(app.view, View::Services);
+    assert_eq!(app.rows.len(), 2);
 
-    app.handle(Action::View(0));
-    app.handle(Action::StatusFilter('d'));
-    assert_eq!(app.status_filter, Some(StatusFilter::Done));
-    assert!(!app.rows.is_empty());
-    assert!(app.rows.iter().all(|r| r.state == RunState::Running));
-    app.handle(Action::Esc); // CONTENT -> PANES
-    assert_eq!(app.layer, Layer::Panes);
-    app.handle(Action::Esc); // PANES Esc clears filters
-    assert_eq!(app.status_filter, None);
+    // Inline filter `/` narrows services and Esc clears.
+    app.handle(Action::Search);
+    assert_eq!(app.mode, Mode::Filter);
+    for ch in "gradle".chars() {
+        app.handle(Action::Char(ch));
+    }
+    assert_eq!(app.rows.len(), 1);
+    assert_eq!(app.rows[0].label, "gradle-app");
+    app.handle(Action::Enter);
+    assert_eq!(app.mode, Mode::Normal);
+    app.handle(Action::Esc);
+    assert_eq!(app.rows.len(), 2);
 
-    app.handle(Action::JdkPicker);
-    assert_eq!(app.mode, Mode::JdkPicker);
-    app.handle(Action::Move(1));
+    // Unified Config Drawer (`c`) lets user pick JDK, Maven, BuildMode, Eco, etc.
+    app.handle(Action::ConfigOrClear);
+    assert_eq!(app.mode, Mode::ConfigDrawer);
+    // Navigate to field 3 (JDK), cycle Auto -> JDK 0 -> JDK 1.
+    app.handle(Action::Tab); // 1 config_file
+    app.handle(Action::Tab); // 2 port
+    app.handle(Action::Tab); // 3 jdk
+    app.handle(Action::MoveHorizontal(1)); // JDK 0
+    app.handle(Action::MoveHorizontal(1)); // JDK 1
+    // Navigate to field 6 (BuildMode), cycle Auto -> Skip.
+    app.handle(Action::Tab); // 4 maven
+    app.handle(Action::Tab); // 5 idea_config
+    app.handle(Action::Tab); // 6 build_mode
+    app.handle(Action::MoveHorizontal(1)); // Skip
     app.handle(Action::Enter);
     assert_eq!(app.mode, Mode::Normal);
     assert_eq!(app.active_jdk, 1);
+    assert!(app.jdk_pinned);
+    assert_eq!(app.cfg.effective_build_mode(), BuildMode::Skip);
 
-    app.handle(Action::MavenPicker);
+    // Context Action Palette (`x`) toggles LayoutMode and Eco mode cleanly.
+    app.handle(Action::Palette);
+    assert_eq!(app.mode, Mode::ActionPalette);
+    for ch in "layout".chars() {
+        app.handle(Action::Char(ch));
+    }
+    let matches = app.palette_actions();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].kind, PaletteActionKind::ToggleLayout);
     app.handle(Action::Enter);
-    assert_eq!(app.active_maven, 0);
+    assert_eq!(app.mode, Mode::Normal);
+    assert_eq!(app.layout, LayoutMode::Split);
 
     app.handle(Action::Help);
     assert_eq!(app.mode, Mode::Help);
     app.handle(Action::Esc);
-    assert_eq!(app.mode, Mode::Normal);
-
-    app.handle(Action::Goto);
-    assert_eq!(app.mode, Mode::Goto);
-    app.handle(Action::FilterChar('d'));
-    app.handle(Action::Enter);
     assert_eq!(app.mode, Mode::Normal);
 
     app.handle(Action::Quit(false));
@@ -434,8 +414,11 @@ fn state_machine_navigation_filters_and_pickers() {
 #[test]
 fn confirm_gate_for_external_process_stop() {
     let mut app = test_app();
-    // First row is the externally-started app in the RUNNING group.
-    let running_idx = app.rows.iter().position(|r| r.group == "RUNNING").unwrap();
+    let running_idx = app
+        .rows
+        .iter()
+        .position(|r| matches!(r.kind, RowKind::App { pid: Some(_), .. }))
+        .unwrap();
     app.selected = running_idx;
     app.handle(Action::Stop);
     assert_eq!(
@@ -500,7 +483,7 @@ fn confirm_gate_for_managed_running_process_stop() {
 #[test]
 fn config_roundtrip_preserves_settings() {
     let cfg = Config {
-        prefix: "ctrl+a".into(),
+        build_mode: BuildMode::Skip,
         preferred_jdk: Some("temurin-21".into()),
         extra_args: vec!["--spring.profiles.active=dev".into()],
         skip_jbr: true,
@@ -509,11 +492,17 @@ fn config_roundtrip_preserves_settings() {
 
     let raw = toml::to_string_pretty(&cfg).unwrap();
     let parsed: Config = toml::from_str(&raw).unwrap();
-    assert_eq!(parsed.prefix, "ctrl+a");
+    assert_eq!(parsed.build_mode, BuildMode::Skip);
     assert_eq!(parsed.preferred_jdk.as_deref(), Some("temurin-21"));
     assert_eq!(parsed.extra_args, cfg.extra_args);
     assert!(parsed.skip_jbr);
     assert_eq!(parsed.max_depth, cfg.max_depth);
+
+    // Legacy config files with `prefix` or `build_on_launch = false` still parse cleanly.
+    let mut legacy: Config =
+        toml::from_str("prefix = \"ctrl+a\"\nbuild_on_launch = false\n").unwrap();
+    legacy.normalize();
+    assert_eq!(legacy.effective_build_mode(), BuildMode::Skip);
 }
 
 #[test]
@@ -843,38 +832,27 @@ fn launchable_filter_keeps_only_runnable_modules() {
 }
 
 #[test]
-fn vim_layers_start_with_nothing_selected() {
+fn startup_focuses_services_directly_and_tab_switches_to_log() {
     let mut app = test_app();
-    assert_eq!(app.layer, Layer::Panes);
-    assert!(app.hover.is_none(), "no window is selected on startup");
-    let start = app.selected;
+    assert_eq!(app.focus, Focus::Services);
+    assert_eq!(app.selected, 0);
 
-    app.handle(Action::Vim('h'));
-    assert_eq!(app.hover, Some(Focus::Sidebar));
-    assert_eq!(app.layer, Layer::Panes);
-    assert_eq!(app.selected, start, "PANES navigation must not move rows");
-
-    app.handle(Action::Vim('j'));
-    assert_eq!(app.hover, Some(Focus::Log));
-    app.handle(Action::Vim('k'));
-    assert_eq!(app.hover, Some(Focus::List));
-
-    app.handle(Action::Enter);
-    assert_eq!(app.layer, Layer::Content);
-    assert_eq!(app.focus, Focus::List);
-    app.handle(Action::Vim('j'));
-    assert_eq!(app.selected, start + 1);
+    app.handle(Action::Move(1));
+    assert_eq!(app.selected, 1, "j/k moves services immediately on startup");
 
     let view = app.view;
-    app.handle(Action::Vim('h'));
-    assert!(app.view != view, "h/l switch workspace inside ITEMS");
+    app.handle(Action::MoveHorizontal(1));
+    assert!(app.view != view, "h/l switches Services/Running tab");
+
+    app.handle(Action::SwitchPane);
+    assert_eq!(app.focus, Focus::Log, "Tab switches focus into Live Log");
 
     app.handle(Action::Esc);
-    assert_eq!(app.layer, Layer::Panes);
-    let held = app.selected;
-    app.handle(Action::Vim('j'));
-    assert_eq!(app.selected, held, "back in PANES, j only picks a window");
-    assert_eq!(app.hover, Some(Focus::Log));
+    assert_eq!(
+        app.focus,
+        Focus::Services,
+        "Esc inside Live Log returns focus to Services"
+    );
 }
 
 #[test]
@@ -902,23 +880,15 @@ fn log_yank_ranges_cover_line_visual_and_all() {
 }
 
 #[test]
-fn renders_panes_content_log_cursor_and_visual_without_panic() {
+fn renders_focus_states_log_cursor_and_visual_without_panic() {
     let mut app = test_app();
     let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
-    for (layer, focus, visual) in [
-        (Layer::Panes, Focus::List, false),
-        (Layer::Content, Focus::List, false),
-        (Layer::Content, Focus::Sidebar, false),
-        (Layer::Content, Focus::Log, false),
-        (Layer::Content, Focus::Log, true),
+    for (focus, visual) in [
+        (Focus::Services, false),
+        (Focus::Log, false),
+        (Focus::Log, true),
     ] {
-        app.layer = layer;
         app.focus = focus;
-        app.hover = if layer == Layer::Panes {
-            None
-        } else {
-            Some(focus)
-        };
         app.visual_anchor = visual.then_some(0);
         app.log_cursor = 0;
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
@@ -930,12 +900,12 @@ fn renders_panes_content_log_cursor_and_visual_without_panic() {
 /// A real short-lived process so `current_log_id()` / `logs_for()` are exercised
 /// through the same path as a live `spring-boot:run`.
 #[cfg(windows)]
-fn fake_log_runner() -> (Runner, String, PathBuf) {
+fn fake_log_runner(tag: &str) -> (Runner, String, PathBuf) {
     use std::fs;
     use std::thread::sleep;
     use std::time::Duration;
 
-    let tmp = std::env::temp_dir().join(format!("tspb-yank-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("tspb-yank-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let bin = tmp.join("bin");
     fs::create_dir_all(&bin).unwrap();
@@ -992,9 +962,11 @@ fn fake_log_runner() -> (Runner, String, PathBuf) {
 #[cfg(windows)]
 #[test]
 fn log_window_yanks_line_range_and_whole_log() {
-    let (runner, id, tmp) = fake_log_runner();
+    let (runner, id, tmp) = fake_log_runner("yank");
     let mut app = test_app();
     app.runner = runner;
+    app.rebuild_rows();
+    app.selected = 0;
     app.selected_log_id = Some(id.clone());
     let total = app.runner.log_len(&id);
     assert!(
@@ -1002,9 +974,8 @@ fn log_window_yanks_line_range_and_whole_log() {
         "expected command line + two yank lines: {total}"
     );
 
-    app.handle(Action::Vim('j')); // PANES -> LOG
-    app.handle(Action::Enter); // CONTENT/LOG
-    assert!(app.is_log_content());
+    app.handle(Action::SwitchPane); // Services -> Log
+    assert_eq!(app.focus, Focus::Log);
     assert_eq!(app.log_cursor, total - 1);
 
     // A real log buffer also exercises the scrollbar + cursor-highlight branch.
@@ -1014,9 +985,9 @@ fn log_window_yanks_line_range_and_whole_log() {
     app.handle(Action::CopyLine); // y
     assert_eq!(app.clipboard.as_deref().unwrap().lines().count(), 1);
 
-    app.handle(Action::Vim('k'));
+    app.handle(Action::Move(-1));
     app.handle(Action::Visual); // v
-    app.handle(Action::Vim('k'));
+    app.handle(Action::Move(-1));
     app.handle(Action::CopyLine); // y over VISUAL range
     assert_eq!(app.clipboard.as_deref().unwrap().lines().count(), 2);
     assert!(app.visual_anchor.is_none(), "a yank ends VISUAL mode");
@@ -1251,22 +1222,23 @@ fn selecting_another_running_row_switches_detail_and_log() {
         "DETAIL still points at the previous row: {detail_row}"
     );
 
-    // Going back works the same way, and toolchain rows keep the last stream.
+    // Going back works the same way, and an idle project row keeps the last stream.
     app.selected = row_a;
     app.tick();
     assert_eq!(app.current_log_id().as_deref(), Some(id_a.as_str()));
-    let jdk_row = app
+    if let Some(idle_row) = app
         .rows
         .iter()
-        .position(|r| matches!(r.kind, RowKind::Jdk(_)))
-        .expect("inventory has a JDK row");
-    app.selected = jdk_row;
-    app.tick();
-    assert_eq!(
-        app.current_log_id().as_deref(),
-        Some(id_a.as_str()),
-        "a non-app row keeps the last stream instead of blanking the pane"
-    );
+        .position(|r| matches!(r.kind, RowKind::App { pid: None, .. }))
+    {
+        app.selected = idle_row;
+        app.tick();
+        assert_eq!(
+            app.current_log_id().as_deref(),
+            Some(id_a.as_str()),
+            "an idle project row keeps the last stream instead of blanking the pane"
+        );
+    }
 
     let _ = app.runner.stop(&id_a);
     let _ = app.runner.stop(&id_b);
@@ -1386,15 +1358,14 @@ fn follow_tails_new_lines_but_copying_freezes_the_view() {
     app.tick();
     assert_eq!(app.current_log_id().as_deref(), Some(id.as_str()));
 
-    // Opening the pane keeps following the tail and parks the cursor on it.
-    app.handle(Action::Vim('j'));
-    app.handle(Action::Enter);
-    assert!(app.is_log_content());
+    // Focusing the log pane keeps following the tail and parks the cursor on it.
+    app.handle(Action::SwitchPane);
+    assert_eq!(app.focus, Focus::Log);
     assert!(app.log_follow, "opening LOG keeps tailing");
     assert_eq!(app.log_cursor, app.runner.log_len(&id).saturating_sub(1));
 
     // Scroll up one line (freezes the view), then yank: nothing may move.
-    app.handle(Action::Vim('k'));
+    app.handle(Action::Move(-1));
     assert!(!app.log_follow);
     let (cursor, scroll) = (app.log_cursor, app.log_scroll);
     app.handle(Action::CopyLine);
@@ -1545,8 +1516,7 @@ fn colourised_output_renders_as_style_and_yanks_as_plain_text() {
     );
 
     // Yanking the line drops the styling instead of copying it.
-    app.handle(Action::Vim('j'));
-    app.handle(Action::Enter);
+    app.handle(Action::SwitchPane);
     app.handle(Action::CopyLine);
     let yanked = app.clipboard.clone().expect("yanked to the clipboard");
     assert!(!yanked.contains('\u{1b}'), "clipboard is plain: {yanked:?}");
@@ -1556,49 +1526,27 @@ fn colourised_output_renders_as_style_and_yanks_as_plain_text() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// `prefix z` already had a renderer; these two cover the state transitions
-/// around it, which used to leave the wrong pane on screen.
 #[test]
-fn zoom_follows_the_pane_you_enter() {
+fn zoom_toggles_full_screen_and_tab_switches_zoomed_pane() {
     let mut app = test_app();
-    app.handle(Action::Focus(2)); // jump into LOG
+    app.handle(Action::SwitchPane); // jump into LOG
     assert_eq!(app.focus, Focus::Log);
     app.handle(Action::Zoom);
-    assert_eq!(app.zoom, Some(Focus::Log));
+    assert!(app.zoom);
 
-    // Leave to PANES, highlight WORKSPACES, enter it: the zoom must follow,
-    // otherwise the layout keeps showing LOG and Enter looks broken.
-    app.handle(Action::Esc);
-    assert_eq!(app.layer, Layer::Panes);
-    app.handle(Action::Vim('h'));
-    assert_eq!(app.hover, Some(Focus::Sidebar));
-    app.handle(Action::Enter);
-    assert_eq!(app.focus, Focus::Sidebar);
-    assert_eq!(app.zoom, Some(Focus::Sidebar));
+    // Tab switches the zoomed view directly to Services.
+    app.handle(Action::SwitchPane);
+    assert_eq!(app.focus, Focus::Services);
+    assert!(app.zoom);
 
     app.handle(Action::Zoom);
-    assert_eq!(app.zoom, None, "prefix z toggles back to the split layout");
+    assert!(!app.zoom, "z toggles back to dual-pane layout");
 }
 
 #[test]
-fn zoom_in_panes_uses_the_highlighted_pane() {
+fn zoomed_rendering_hides_the_other_pane() {
     let mut app = test_app();
-    assert_eq!((app.layer, app.hover), (Layer::Panes, None));
-    app.handle(Action::Vim('j')); // highlight LOG without entering it
-    assert_eq!(app.hover, Some(Focus::Log));
-    app.handle(Action::Zoom);
-    assert_eq!(
-        app.zoom,
-        Some(Focus::Log),
-        "the highlight decides without entering the pane"
-    );
-    assert_eq!(app.layer, Layer::Panes, "zooming must not enter the pane");
-}
-
-#[test]
-fn zoomed_rendering_hides_the_other_panes() {
-    let mut app = test_app();
-    app.handle(Action::Focus(2));
+    app.handle(Action::SwitchPane);
     app.handle(Action::Zoom);
 
     let mut terminal = Terminal::new(TestBackend::new(110, 28)).unwrap();
@@ -1614,80 +1562,28 @@ fn zoomed_rendering_hides_the_other_panes() {
         screen.contains("ZOOM"),
         "the header flags the full-screen mode"
     );
-    assert!(screen.contains("LOG"), "the zoomed pane is the one drawn");
     assert!(
-        !screen.contains("WORKSPACES"),
-        "the sidebar must be hidden while LOG is zoomed"
+        screen.contains("LIVE LOG"),
+        "the zoomed pane is the one drawn"
     );
     assert!(
-        !screen.contains(" ITEMS ("),
-        "the item list must be hidden while LOG is zoomed"
+        !screen.contains(" SERVICES ("),
+        "the Services pane must be hidden while LIVE LOG is zoomed"
     );
 }
 
-/// The key has to survive event translation first: it used to map to
-/// Action::None, so the handler below was unreachable from a real keypress.
 #[test]
-fn bare_z_reaches_the_app() {
+fn bare_z_reaches_the_app_and_toggles_zoom() {
     assert_eq!(
-        event::translate(
-            key(KeyCode::Char('z'), KeyModifiers::NONE),
-            false,
-            false,
-            'b'
-        ),
-        Action::Vim('z')
+        event::translate(key(KeyCode::Char('z'), KeyModifiers::NONE), false),
+        Action::Zoom
     );
-    assert_eq!(
-        event::translate(
-            key(KeyCode::Char('z'), KeyModifiers::NONE),
-            true,
-            false,
-            'b'
-        ),
-        Action::Zoom,
-        "the prefix form still works"
-    );
-}
-
-/// No prefix, no palette: `z` inside a window goes full screen and back.
-#[test]
-fn z_toggles_full_screen_inside_a_window() {
     let mut app = test_app();
-    app.handle(Action::Focus(2)); // jump into LOG
-    assert_eq!((app.layer, app.focus), (Layer::Content, Focus::Log));
-
-    app.handle(Action::Vim('z'));
-    assert_eq!(app.zoom, Some(Focus::Log));
-    assert_eq!(
-        app.focus,
-        Focus::Log,
-        "zooming keeps the cursor in the pane"
-    );
-
-    app.handle(Action::Vim('z'));
-    assert_eq!(app.zoom, None, "the same key restores the split layout");
-
-    // ITEMS behaves the same way.
-    app.handle(Action::Focus(1));
-    app.handle(Action::Vim('z'));
-    assert_eq!(app.zoom, Some(Focus::List));
-}
-
-/// PANES starts with nothing targeted, but once a window is highlighted `z`
-/// must zoom it without requiring Enter first.
-#[test]
-fn bare_z_in_panes_zooms_the_highlighted_window() {
-    let mut app = test_app();
-    app.handle(Action::Vim('z'));
-    assert_eq!(app.zoom, None, "nothing is targeted yet");
-    assert_eq!(app.layer, Layer::Panes);
-
-    app.handle(Action::Vim('j')); // highlight LOG
-    assert_eq!(app.hover, Some(Focus::Log));
-    app.handle(Action::Vim('z'));
-    assert_eq!(app.zoom, Some(Focus::Log));
-    assert_eq!(app.layer, Layer::Panes, "zooming does not enter the pane");
+    app.handle(Action::Zoom);
+    assert!(app.zoom);
+    assert_eq!(app.focus, Focus::Services);
+    app.handle(Action::Zoom);
+    assert!(!app.zoom);
 }
 
 #[test]
@@ -1774,17 +1670,21 @@ fn managed_app_deduplicates_scanned_java_process_and_inherits_ports() {
     }];
     app.rebuild_rows();
 
-    // Verify there is ONLY ONE RUNNING row (the managed one, with port 8080 attached)
-    let running_rows: Vec<_> = app.rows.iter().filter(|r| r.group == "RUNNING").collect();
+    // Verify there is ONLY ONE running row (the managed one, with port 8080 attached)
+    let running_rows: Vec<_> = app
+        .rows
+        .iter()
+        .filter(|r| matches!(r.kind, RowKind::App { pid: Some(_), .. }))
+        .collect();
     assert_eq!(
         running_rows.len(),
         1,
         "scanned Java process must be deduplicated when managed: {running_rows:?}"
     );
     assert!(
-        running_rows[0].detail.contains(":8080"),
-        "managed row should display detected ports: {}",
-        running_rows[0].detail
+        running_rows[0].ports.contains(&8080),
+        "managed row should carry detected ports: {:?}",
+        running_rows[0].ports
     );
 
     let _ = app.stop_managed(&id);
@@ -1859,8 +1759,16 @@ fn unmanaged_running_app_discovers_log_file_and_streams_it() {
     let running_idx = app
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "DemoAppApplication")
-        .expect("must have RUNNING row for DemoAppApplication");
+        .position(|r| {
+            matches!(
+                r.kind,
+                RowKind::App {
+                    pid: Some(12345),
+                    ..
+                }
+            )
+        })
+        .expect("must have running row for pid 12345");
     app.selected = running_idx;
 
     let log_id = app
@@ -2115,7 +2023,7 @@ fn find_log_file_does_not_cross_contaminate_shared_logs_dir() {
     }];
     app.inv.running.clear();
     app.rebuild_rows();
-    app.selected = app.rows.iter().position(|r| r.group == "PROJECTS").unwrap();
+    app.selected = 0;
     assert!(
         app.current_log_id().is_none(),
         "idle project row should not pretend to have a live log stream"
@@ -2244,15 +2152,19 @@ fn tui_jdk_picker_overrides_pom_java_version_and_reports_actual_jdk() {
 
     let mut app = App::with_inventory(Config::default(), inv);
     assert_eq!(app.active_jdk, 0);
-    // Explicitly switch to JDK 21 via JdkPicker in the TUI.
-    app.handle(Action::JdkPicker);
-    app.handle(Action::Move(1));
+    // Explicitly switch to JDK 21 via Unified Config Drawer (`c`).
+    app.handle(Action::ConfigOrClear);
+    assert_eq!(app.mode, Mode::ConfigDrawer);
+    app.handle(Action::Tab); // 1 config_file
+    app.handle(Action::Tab); // 2 port
+    app.handle(Action::Tab); // 3 jdk
+    app.handle(Action::MoveHorizontal(1)); // JDK 0
+    app.handle(Action::MoveHorizontal(1)); // JDK 1 (corretto-21)
     app.handle(Action::Enter);
     assert_eq!(app.active_jdk, 1);
     assert!(app.jdk_pinned);
 
-    let proj_row = app.rows.iter().position(|r| r.group == "PROJECTS").unwrap();
-    app.selected = proj_row;
+    app.selected = 0;
     let id = app.launch_project(0).unwrap();
     wait_for_line(&mut app.runner, &id, "JDK_USED=");
     let logs = app.runner.logs_for(&id);
@@ -2364,9 +2276,13 @@ fn view_counts_cjk_wrapping_and_scrolled_mouse_click_stay_consistent() {
         origin: Origin::System,
     });
     app.rebuild_rows();
-    let expected_running = app.rows.iter().filter(|r| r.group == "RUNNING").count();
+    let expected_running = app
+        .rows
+        .iter()
+        .filter(|r| matches!(r.kind, RowKind::App { pid: Some(_), .. }))
+        .count();
     assert_eq!(app.view_count(View::Running), expected_running);
-    assert_eq!(app.view_count(View::All), app.rows.len());
+    assert_eq!(app.view_count(View::Services), app.rows.len());
 
     // CJK characters occupy 2 terminal columns each.
     let cjk = "2026-11-24 INFO 任务【测试】创建通知已发送至执行人";
@@ -2375,18 +2291,17 @@ fn view_counts_cjk_wrapping_and_scrolled_mouse_click_stay_consistent() {
         "CJK double-width line must budget >=2 rows at width 40"
     );
 
-    // Scrolled mouse click respects list_scroll_offset.
+    // Scrolled mouse click respects list_scroll_offset (+1 border, +1 column header).
     app.list_scroll_offset = 1;
     app.hitboxes.list = ratatui::layout::Rect::new(0, 0, 80, 10);
     app.handle(Action::Mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         column: 5,
-        row: 2, // 2nd content line -> lines()[1 + 1]
+        row: 3, // y=2 is first row -> list_scroll_offset(1) + 1 = row 2
         modifiers: crossterm::event::KeyModifiers::NONE,
     }));
-    let target_row = app.lines().get(2).and_then(|l| l.row);
-    if let Some(r) = target_row {
-        assert_eq!(app.selected, r);
+    if app.rows.len() > 2 {
+        assert_eq!(app.selected, 2);
     }
 }
 
@@ -2432,13 +2347,17 @@ fn descendant_process_dedups_even_when_sibling_modules_share_main_class() {
     }];
     app.rebuild_rows();
 
-    let running_rows: Vec<_> = app.rows.iter().filter(|r| r.group == "RUNNING").collect();
+    let running_rows: Vec<_> = app
+        .rows
+        .iter()
+        .filter(|r| matches!(r.kind, RowKind::App { pid: Some(_), .. }))
+        .collect();
     assert_eq!(
         running_rows.len(),
         1,
         "child JVM spawned under managed pid must dedup regardless of duplicate main_class: {running_rows:?}"
     );
-    assert!(running_rows[0].detail.contains(":7020"));
+    assert!(running_rows[0].ports.contains(&7020));
 
     // Also verify argfile classpath module resolution for detached/external processes.
     let cp = r#""C:\\repo\\synergy-server-cloud\\synergy-process-cloud-start\\target\\classes;C:\\Users\\x\\.m2\\a.jar""#;
@@ -2538,17 +2457,32 @@ fn switching_to_running_service_without_log_clears_previous_stream() {
     let row_a = app
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "AppA")
+        .position(|r| {
+            matches!(
+                r.kind,
+                RowKind::App {
+                    pid: Some(10001),
+                    ..
+                }
+            )
+        })
         .unwrap();
     let row_b = app
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "AppB")
+        .position(|r| {
+            matches!(
+                r.kind,
+                RowKind::App {
+                    pid: Some(10002),
+                    ..
+                }
+            )
+        })
         .unwrap();
 
-    // Enter ITEMS and land on AppA: stream points to svc-a log.
-    app.layer = Layer::Content;
-    app.focus = Focus::List;
+    // Focus Services and land on AppA: stream points to svc-a log.
+    app.focus = Focus::Services;
     app.selected = row_a;
     app.tick();
     assert!(
@@ -2658,17 +2592,32 @@ fn shared_file_log_and_immediate_move_sync_are_reported() {
         },
     ];
     app.rebuild_rows();
-    app.layer = Layer::Content;
-    app.focus = Focus::List;
+    app.focus = Focus::Services;
     let row_proc = app
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "ProcessApp")
+        .position(|r| {
+            matches!(
+                r.kind,
+                RowKind::App {
+                    pid: Some(20001),
+                    ..
+                }
+            )
+        })
         .unwrap();
     let row_sys = app
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "SystemApp")
+        .position(|r| {
+            matches!(
+                r.kind,
+                RowKind::App {
+                    pid: Some(20002),
+                    ..
+                }
+            )
+        })
         .unwrap();
 
     // Selecting ProcessApp (pid 20001, :7017) filters to process lines + stacktrace.
@@ -3239,23 +3188,22 @@ fn idea_style_log_enter_blank_lines_and_right_click_clear_file_log() {
         origin: Origin::System,
     }];
     app.rebuild_rows();
-    app.layer = Layer::Content;
-    app.focus = Focus::List;
+    app.focus = Focus::Services;
     app.selected = app
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "AppA")
+        .position(|r| matches!(r.kind, RowKind::App { pid: Some(_), .. }))
         .unwrap();
     app.tick();
 
     let id = app.current_log_id().expect("file log resolved");
     assert_eq!(app.logs_for(&id), vec!["LINE_ONE", "LINE_TWO"]);
 
-    // Enter LOG pane and press Enter 3 times to insert 3 blank separator lines.
+    // Focus LOG pane via Tab and press Enter 3 times to insert 3 blank separator lines.
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    app.handle(Action::Focus(2));
-    assert!(app.is_log_content());
+    app.handle(Action::SwitchPane);
+    assert_eq!(app.focus, Focus::Log);
     for _ in 0..3 {
         app.handle(Action::Enter);
     }
@@ -3314,24 +3262,18 @@ fn idea_style_log_enter_blank_lines_and_right_click_clear_file_log() {
     app.tick();
     assert_eq!(app.logs_for(&id), vec!["AFTER_CLEAR"]);
 
-    // Verify Ctrl+L and Shift+C also translate to ClearLog and clear directly.
+    // Verify Ctrl+L, Shift+C, and lowercase `c` inside LOG clear directly.
     assert_eq!(
-        event::translate(
-            key(KeyCode::Char('l'), KeyModifiers::CONTROL),
-            false,
-            false,
-            'b'
-        ),
+        event::translate(key(KeyCode::Char('l'), KeyModifiers::CONTROL), false),
         Action::ClearLog
     );
     assert_eq!(
-        event::translate(
-            key(KeyCode::Char('C'), KeyModifiers::SHIFT),
-            false,
-            false,
-            'b'
-        ),
+        event::translate(key(KeyCode::Char('C'), KeyModifiers::SHIFT), false),
         Action::ClearLog
+    );
+    assert_eq!(
+        event::translate(key(KeyCode::Char('c'), KeyModifiers::NONE), false),
+        Action::ConfigOrClear
     );
     app.handle(Action::ClearLog);
     assert!(app.logs_for(&id).is_empty());
@@ -3429,31 +3371,45 @@ fn idea_style_shared_file_log_clear_and_blank_lines_are_per_pid() {
         },
     ];
     app.rebuild_rows();
-    app.layer = Layer::Content;
-    app.focus = Focus::List;
+    app.focus = Focus::Services;
     let row_proc = app
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "ProcessApp")
+        .position(|r| {
+            matches!(
+                r.kind,
+                RowKind::App {
+                    pid: Some(20001),
+                    ..
+                }
+            )
+        })
         .unwrap();
     let row_sys = app
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "SystemApp")
+        .position(|r| {
+            matches!(
+                r.kind,
+                RowKind::App {
+                    pid: Some(20002),
+                    ..
+                }
+            )
+        })
         .unwrap();
 
     app.selected = row_proc;
     app.tick();
     let id = app.current_log_id().unwrap();
-    app.handle(Action::Focus(2));
-    app.handle(Action::ClearLog);
+    app.handle(Action::SwitchPane);
+    app.handle(Action::ConfigOrClear); // `c` in Log clears
     app.handle(Action::Enter);
     app.handle(Action::Enter);
     assert_eq!(app.logs_for(&id), vec!["", ""]);
 
     // Switching to SystemApp keeps its own lines intact.
-    app.handle(Action::Esc);
-    app.handle(Action::Focus(1));
+    app.handle(Action::Esc); // Log -> Services
     app.handle(Action::Move(row_sys as i32 - row_proc as i32));
     let sys_logs = app.logs_for(&id);
     assert_eq!(sys_logs.len(), 1);
@@ -3465,19 +3421,21 @@ fn idea_style_shared_file_log_clear_and_blank_lines_are_per_pid() {
 #[cfg(windows)]
 #[test]
 fn managed_log_enter_blank_lines_scroll_to_end_follow_and_clear() {
-    let (runner, id, tmp) = fake_log_runner();
+    let (runner, id, tmp) = fake_log_runner("blank");
     let mut app = test_app();
     app.runner = runner;
+    app.rebuild_rows();
+    app.selected = 0;
     app.selected_log_id = Some(id.clone());
 
-    app.handle(Action::Focus(2));
+    app.handle(Action::SwitchPane); // Services -> Log
     let before = app.logs_for(&id).len();
     assert!(before >= 3);
 
     // Scroll up freezes follow; scrolling back down to the final line re-arms FOLLOW.
-    app.handle(Action::Vim('k'));
+    app.handle(Action::Move(-1));
     assert!(!app.log_follow);
-    app.handle(Action::Vim('j'));
+    app.handle(Action::Move(1));
     assert!(app.log_follow);
 
     // Enter inserts blank lines at the end without disturbing running state.
@@ -3716,23 +3674,23 @@ java.lang.IllegalStateException: inventory unavailable\n\
     app.selected = app
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "OrderApp")
+        .position(|r| matches!(r.kind, RowKind::App { pid: Some(_), .. }))
         .unwrap();
     app.tick();
     assert_eq!(app.total_running_memory_mb(), 184);
-    assert!(app.rows[app.selected].detail.contains("184 MB"));
+    assert_eq!(app.rows[app.selected].memory_mb, Some(184));
 
-    // Enter LOG content layer.
-    app.handle(Action::Focus(2));
-    assert!(app.is_log_content());
+    // Focus LOG via Tab.
+    app.handle(Action::SwitchPane);
+    assert_eq!(app.focus, Focus::Log);
     let id = app.current_log_id().unwrap();
     assert_eq!(app.logs_for(&id).len(), 8);
 
-    // `/` inside LOG opens LogSearch (not ITEMS filter), highlights & navigates matches.
-    app.handle(Action::FilterMode);
+    // `/` inside LOG opens LogSearch (not Services filter), highlights & navigates matches.
+    app.handle(Action::Search);
     assert_eq!(app.mode, Mode::LogSearch);
     for ch in "nacos".chars() {
-        app.handle(Action::FilterChar(ch));
+        app.handle(Action::Char(ch));
     }
     app.handle(Action::Enter);
     assert_eq!(app.mode, Mode::Normal);
@@ -3842,25 +3800,43 @@ fn eco_mode_launch_overrides_profile_discovery_and_batch_marks() {
     let mut app = test_app();
     app.inv.projects[0].path = tmp.join("demo-svc");
     app.rebuild_rows();
-    app.handle(Action::Focus(1)); // CONTENT:ITEMS
-    app.selected = app.rows.iter().position(|r| r.group == "PROJECTS").unwrap();
+    app.selected = app
+        .rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r.kind,
+                RowKind::App {
+                    project: Some(0),
+                    ..
+                }
+            )
+        })
+        .unwrap();
 
-    // Toggle Eco mode with `E`.
+    // Toggle Eco mode via Context Action Palette (`x` -> type "eco" -> Enter).
     assert!(!app.eco_mode);
-    app.handle(Action::ToggleEco);
+    app.handle(Action::Palette);
+    for ch in "eco".chars() {
+        app.handle(Action::Char(ch));
+    }
+    app.handle(Action::Enter);
     assert!(app.eco_mode);
 
-    // Open Override modal with `o`, toggle discovered profile chip, set port 8095 & VM flag.
-    app.handle(Action::OverrideModal);
-    assert_eq!(app.mode, Mode::Override);
-    app.handle(Action::MoveHorizontal(1)); // toggles "dev" chip (index 1 after "cloud")
-    app.handle(Action::NextConfig); // move to Server Port field
+    // Open Unified Config Drawer with `c`, toggle discovered profile chip, set port 8095 & VM flag.
+    app.handle(Action::ConfigOrClear);
+    assert_eq!(app.mode, Mode::ConfigDrawer);
+    app.handle(Action::MoveHorizontal(1)); // field 0: toggles "dev" chip (index 1 after "cloud")
+    app.handle(Action::Tab); // field 1: config_file
+    app.handle(Action::Tab); // field 2: Server Port
     for ch in "8095".chars() {
-        app.handle(Action::FilterChar(ch));
+        app.handle(Action::Char(ch));
     }
-    app.handle(Action::NextConfig); // move to VM Options field
+    for _ in 0..6 {
+        app.handle(Action::Tab); // field 8: VM Options
+    }
     for ch in "-Dtenant=acme".chars() {
-        app.handle(Action::FilterChar(ch));
+        app.handle(Action::Char(ch));
     }
     app.handle(Action::Enter);
     assert_eq!(app.mode, Mode::Normal);
@@ -3931,11 +3907,11 @@ fn eco_mode_launch_overrides_profile_discovery_and_batch_marks() {
             .is_some_and(|v| v.contains("-Xmx256m") && v.contains("-Dtenant=acme"))
     );
 
-    // Space marks multiple projects; `u` clears marks.
+    // Space marks multiple services; Esc clears marks.
     app.handle(Action::ToggleMark);
     app.handle(Action::ToggleMark);
     assert_eq!(app.marked_projects.len(), 2);
-    app.handle(Action::ClearMarks);
+    app.handle(Action::Esc);
     assert!(app.marked_projects.is_empty());
 
     let _ = fs::remove_dir_all(&tmp);
@@ -4489,7 +4465,7 @@ fn detached_session_persists_log_file_and_reattaches_on_next_open() {
     let run_idx = reopened
         .rows
         .iter()
-        .position(|r| r.group == "RUNNING" && r.label == "DetachApp")
+        .position(|r| matches!(r.kind, RowKind::App { pid: Some(_), .. }))
         .unwrap();
     assert!(
         reopened.rows[run_idx].detail.contains("detached"),
@@ -4947,26 +4923,47 @@ fn no_build_launch_falls_back_when_classes_missing_and_skips_when_present() {
 }
 
 #[test]
-fn f_key_maps_to_fast_launch_action() {
+fn action_palette_contains_fast_launch_and_pins_port_conflict_fix() {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     assert_eq!(
         crate::event::translate(
-            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
-            false,
-            false,
-            'b'
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            false
         ),
-        Action::FastLaunch
+        Action::Palette
     );
     assert_eq!(
         crate::event::translate(
             Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
-            false,
-            false,
-            'b'
+            false
         ),
         Action::PageDown
     );
+
+    let mut app = test_app();
+    let actions = app.palette_actions();
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.kind == PaletteActionKind::FastLaunch)
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.kind == PaletteActionKind::ForceRebuildLaunch)
+    );
+
+    // When a port conflict is active, the FIX action is automatically pinned at index 0.
+    app.port_conflict = Some(crate::app::PortConflict {
+        project_idx: 0,
+        project_name: "demo-app".into(),
+        port: 8091,
+        blocker_pid: 41204,
+        blocker_name: "java".into(),
+    });
+    let actions = app.palette_actions();
+    assert_eq!(actions[0].kind, PaletteActionKind::ResolvePortConflict);
+    assert!(actions[0].pinned);
 }
 
 #[test]
@@ -5268,39 +5265,24 @@ fn yml_picker_switches_config_preserves_port_and_launches_with_switched_yml() {
         },
     );
 
-    // Direct `p` maps to Action::YmlPicker; prefix `p` still maps to Action::PrevView.
+    // Direct `p` maps to Action::ProfilePicker.
     assert_eq!(
-        event::translate(
-            key(KeyCode::Char('p'), KeyModifiers::NONE),
-            false,
-            false,
-            'b'
-        ),
-        Action::YmlPicker
-    );
-    assert_eq!(
-        event::translate(
-            key(KeyCode::Char('p'), KeyModifiers::NONE),
-            true,
-            false,
-            'b'
-        ),
-        Action::PrevView
+        event::translate(key(KeyCode::Char('p'), KeyModifiers::NONE), false),
+        Action::ProfilePicker
     );
 
-    // Open YmlPicker with `p`, select `application-prod.yml`, press Enter to apply.
-    app.handle(Action::Enter); // PANES -> ITEMS
-    app.handle(Action::YmlPicker);
-    assert_eq!(app.mode, Mode::YmlPicker);
+    // Open ProfilePicker with `p`, select `application-prod.yml`, press Enter to apply.
+    app.handle(Action::ProfilePicker);
+    assert_eq!(app.mode, Mode::ProfilePicker);
     let prod_idx = app
-        .yml_picker
+        .profile_picker
         .as_ref()
         .unwrap()
         .items
         .iter()
         .position(|c| c.kind == SpringConfigKind::Profile("prod".into()))
-        .expect("prod item in YmlPicker");
-    app.yml_picker.as_mut().unwrap().selected = prod_idx;
+        .expect("prod item in ProfilePicker");
+    app.profile_picker.as_mut().unwrap().selected = prod_idx;
     app.handle(Action::Enter);
     assert_eq!(app.mode, Mode::Normal);
 
@@ -5311,23 +5293,21 @@ fn yml_picker_switches_config_preserves_port_and_launches_with_switched_yml() {
         Some(8099),
         "switching yml must preserve existing port override"
     );
-    let (yml_label, count, overridden) = app.current_yml_info().expect("yml info");
-    assert_eq!(yml_label, "application-prod.yml");
-    assert_eq!(count, 3);
-    assert!(overridden);
+    assert_eq!(app.rows[0].profile, "prod");
+    assert!(app.rows[0].profile_overridden);
 
-    // Re-open YmlPicker, pick `config/local.yml`, and press `R` to switch & launch directly.
-    app.handle(Action::YmlPicker);
+    // Re-open ProfilePicker, pick `config/local.yml`, and press `r` to switch & launch directly.
+    app.handle(Action::ProfilePicker);
     let local_idx = app
-        .yml_picker
+        .profile_picker
         .as_ref()
         .unwrap()
         .items
         .iter()
         .position(|c| matches!(&c.kind, SpringConfigKind::ConfigFile { .. }))
-        .expect("config/local.yml item in YmlPicker");
-    app.yml_picker.as_mut().unwrap().selected = local_idx;
-    app.handle(Action::Restart); // `R` launches immediately
+        .expect("config/local.yml item in ProfilePicker");
+    app.profile_picker.as_mut().unwrap().selected = local_idx;
+    app.handle(Action::Restart); // `r` launches immediately
     assert_eq!(app.mode, Mode::Normal);
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

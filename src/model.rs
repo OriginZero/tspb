@@ -193,13 +193,14 @@ pub enum RunState {
 }
 
 impl RunState {
-    /// Status marker: working / blocked / idle / done
+    /// Concise, intuitive service lifecycle label.
     pub fn marker(self) -> &'static str {
         match self {
-            RunState::Starting => "WORKING",
-            RunState::Failed => "BLOCKED",
-            RunState::Idle | RunState::Exited => "IDLE",
-            RunState::Running => "DONE",
+            RunState::Running => "RUN",
+            RunState::Starting => "BOOT",
+            RunState::Failed => "FAIL",
+            RunState::Idle => "STOP",
+            RunState::Exited => "EXIT",
         }
     }
 
@@ -210,16 +211,6 @@ impl RunState {
             RunState::Idle => "\u{25cb}",
             RunState::Exited => "\u{2298}",
             RunState::Running => "\u{25cf}",
-        }
-    }
-
-    pub fn short(self) -> &'static str {
-        match self {
-            RunState::Starting => "STARTING",
-            RunState::Failed => "FAILED",
-            RunState::Idle => "STOPPED",
-            RunState::Exited => "EXITED",
-            RunState::Running => "RUNNING",
         }
     }
 }
@@ -260,33 +251,46 @@ impl Inventory {
     }
 }
 
-/// One row in the main list / Goto picker. Indices point into `Inventory`.
+/// One row in the Services list. Indices point into `Inventory`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
     App {
         project: Option<usize>,
         pid: Option<u32>,
     },
-    Jdk(usize),
-    Maven(usize),
 }
 
 #[derive(Clone, Debug)]
 pub struct Row {
     pub kind: RowKind,
-    pub group: String,
     pub label: String,
     pub origin: Origin,
     pub state: RunState,
+    pub building: bool,
+    pub profile: String,
+    pub profile_overridden: bool,
+    pub ports: Vec<u16>,
+    pub port_overridden: bool,
+    pub port_conflict: bool,
+    pub memory_mb: Option<u64>,
+    pub managed: bool,
     pub detail: String,
 }
 
 impl Row {
     pub fn search_text(&self) -> String {
+        let ports_str: String = self
+            .ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
         format!(
-            "{} {} {} {}",
-            self.group,
+            "{} {} {} {} {} {}",
+            self.state.marker(),
             self.label,
+            self.profile,
+            ports_str,
             self.origin.label(),
             self.detail
         )
@@ -295,29 +299,17 @@ impl Row {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
-    All,
+    Services,
     Running,
-    Projects,
-    EnvTools,
-    IdeaTools,
 }
 
 impl View {
-    pub const ALL: [View; 5] = [
-        View::All,
-        View::Running,
-        View::Projects,
-        View::EnvTools,
-        View::IdeaTools,
-    ];
+    pub const ALL: [View; 2] = [View::Services, View::Running];
 
     pub fn title(self) -> &'static str {
         match self {
-            View::All => "All",
+            View::Services => "Services",
             View::Running => "Running",
-            View::Projects => "Projects",
-            View::EnvTools => "Env toolchains",
-            View::IdeaTools => "IDEA toolchains",
         }
     }
 }

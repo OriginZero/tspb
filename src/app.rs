@@ -1,5 +1,5 @@
-use crate::config::Config;
-use crate::event::{Action, parse_prefix};
+use crate::config::{BuildMode, Config};
+use crate::event::Action;
 use crate::model::*;
 use crate::runner::{LaunchOptions, Runner, SessionRecord};
 use crate::scan;
@@ -14,32 +14,40 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
-    Sidebar,
-    List,
+    Services,
     Log,
 }
 
 impl Focus {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sidebar => "WORKSPACES",
-            Self::List => "ITEMS",
-            Self::Log => "LOG",
+            Self::Services => "SERVICES",
+            Self::Log => "LIVE LOG",
         }
     }
 }
 
-/// Vim-like two-layer input model.
-///
-/// * `Panes` (default): **no window is active**. h/j/k/l picks a window,
-///   Enter enters it. No pane border or list row is highlighted as focused.
-/// * `Content`: one window is active. h/j/k/l navigates *inside* that window,
-///   Enter acts on the current item, Esc returns to `Panes`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Layer {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayoutMode {
     #[default]
-    Panes,
-    Content,
+    Stacked,
+    Split,
+}
+
+impl LayoutMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stacked => "Stacked",
+            Self::Split => "Split",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Stacked => Self::Split,
+            Self::Split => Self::Stacked,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,53 +55,14 @@ pub enum Mode {
     Normal,
     Filter,
     LogSearch,
+    ProfilePicker,
+    ConfigDrawer,
+    ActionPalette,
     Help,
-    Goto,
-    JdkPicker,
-    MavenPicker,
-    ConfigPicker,
-    YmlPicker,
-    Override,
     ConfirmStop,
     ConfirmQuit,
     ConfirmKillPort,
     LogMenu,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusFilter {
-    Working,
-    Blocked,
-    Idle,
-    Done,
-}
-
-impl StatusFilter {
-    pub fn from_key(c: char) -> Option<Self> {
-        match c {
-            'w' => Some(Self::Working),
-            'b' => Some(Self::Blocked),
-            'i' => Some(Self::Idle),
-            'd' => Some(Self::Done),
-            _ => None,
-        }
-    }
-    pub fn matches(self, state: RunState) -> bool {
-        match self {
-            Self::Working => state == RunState::Starting,
-            Self::Blocked => state == RunState::Failed,
-            Self::Idle => matches!(state, RunState::Idle | RunState::Exited),
-            Self::Done => state == RunState::Running,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Working => "WORKING",
-            Self::Blocked => "BLOCKED",
-            Self::Idle => "IDLE",
-            Self::Done => "DONE",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +102,7 @@ impl LogMenuItem {
 
     pub fn shortcut(self) -> &'static str {
         match self {
-            Self::ClearAll => "C",
+            Self::ClearAll => "c",
             Self::InsertBlankLine => "Enter",
             Self::CopyLine => "y",
             Self::CopyAll => "Y",
@@ -153,16 +122,11 @@ pub struct LogContextMenu {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hitboxes {
-    pub sidebar: Rect,
+    pub tab_services: Rect,
+    pub tab_running: Rect,
     pub list: Rect,
-    pub detail: Rect,
     pub log: Rect,
     pub log_menu: Rect,
-}
-
-pub struct LineEntry {
-    pub row: Option<usize>,
-    pub group: String,
 }
 
 #[derive(Clone, Debug)]
@@ -190,25 +154,68 @@ pub struct FileLogOverlay {
 }
 
 #[derive(Clone, Debug)]
-pub struct YmlPickerState {
+pub struct ProfilePickerState {
     pub project_idx: usize,
     pub project_name: String,
     pub items: Vec<SpringConfig>,
     pub selected: usize,
 }
 
+/// Unified Run Configuration Drawer (`c`), consolidating JDK, Maven, IDEA Run Config,
+/// Profile/YML, Port, Build Mode, Eco Mode, VM Options, and Program Args into one screen.
 #[derive(Clone, Debug)]
-pub struct OverrideDraft {
+pub struct ConfigDraft {
     pub project_idx: usize,
     pub project_name: String,
-    pub field: usize, // 0 = profiles, 1 = port, 2 = vm_options, 3 = extra_args, 4 = config_file
+    /// 0=profiles, 1=config_file, 2=port, 3=jdk, 4=maven, 5=idea_config, 6=build_mode, 7=eco, 8=vm, 9=args
+    pub field: usize,
     pub profiles: String,
+    pub config_file: String,
     pub port: String,
+    /// `None` = Auto (resolved from IDEA run config / `.idea/misc.xml` / pom `<java.version>`).
+    pub jdk_choice: Option<usize>,
+    pub maven_idx: usize,
+    pub config_idx: usize,
+    pub build_mode: BuildMode,
+    pub eco_mode: bool,
     pub vm_options: String,
     pub extra_args: String,
-    pub config_file: String,
     pub discovered_profiles: Vec<String>,
     pub chip_cursor: usize,
+}
+
+impl ConfigDraft {
+    pub const FIELD_COUNT: usize = 10;
+
+    pub fn is_text_field(&self) -> bool {
+        matches!(self.field, 0 | 1 | 2 | 8 | 9)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteActionKind {
+    ResolvePortConflict,
+    ForceRebuildLaunch,
+    FastLaunch,
+    OpenBrowser,
+    ToggleEco,
+    CycleBuildMode,
+    ToggleLayout,
+    SaveLog,
+    InsertBlankLine,
+    ClearLog,
+    Rescan,
+    ClearMarks,
+    StopAllAndQuit,
+}
+
+#[derive(Clone, Debug)]
+pub struct PaletteAction {
+    pub kind: PaletteActionKind,
+    pub title: String,
+    pub desc: String,
+    pub badge: &'static str,
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -236,33 +243,22 @@ pub struct App {
     pub runner: Runner,
     pub view: View,
     pub focus: Focus,
-    pub layer: Layer,
-    /// The window highlighted while in the PANES layer. `None` on startup:
-    /// literally nothing is selected until the first h/j/k/l.
-    pub hover: Option<Focus>,
+    pub layout: LayoutMode,
     pub mode: Mode,
-    pub prefix_active: bool,
-    pub prefix_char: char,
-    pub show_sidebar: bool,
-    pub show_log: bool,
-    pub zoom: Option<Focus>,
+    pub zoom: bool,
     pub rows: Vec<Row>,
     pub selected: usize,
-    pub sidebar_selected: usize,
-    pub picker_selected: usize,
     pub filter: String,
-    pub goto_filter: String,
-    pub help_scroll: usize,
-    pub status_filter: Option<StatusFilter>,
     pub active_jdk: usize,
     pub jdk_pinned: bool,
     pub active_maven: usize,
     pub active_config: HashMap<String, usize>,
     pub eco_mode: bool,
     pub overrides: HashMap<PathBuf, LaunchOverride>,
-    pub override_draft: Option<OverrideDraft>,
-    pub yml_picker: Option<YmlPickerState>,
-    spring_configs_cache: RefCell<HashMap<PathBuf, Vec<SpringConfig>>>,
+    pub config_draft: Option<ConfigDraft>,
+    pub profile_picker: Option<ProfilePickerState>,
+    pub action_filter: String,
+    pub action_selected: usize,
     pub marked_projects: HashSet<PathBuf>,
     pub detached_sessions: Vec<SessionRecord>,
     pub port_conflict: Option<PortConflict>,
@@ -274,7 +270,7 @@ pub struct App {
     log_file_cache: LogFileCache,
     pub log_follow: bool,
     pub log_scroll: usize,
-    /// Absolute index of the yank/scroll cursor inside the log ring buffer.
+    /// Absolute index of the yank/scroll cursor inside the active log buffer.
     pub log_cursor: usize,
     pub log_search: String,
     pub log_level_filter: LogLevelFilter,
@@ -291,10 +287,10 @@ pub struct App {
     pub log_line_rows: Vec<usize>,
     /// Right-click IDEA-style context menu state for the LOG pane.
     pub log_menu: Option<LogContextMenu>,
-    /// Current scroll offset of the ITEMS list widget, written by the renderer.
+    /// Current scroll offset of the Services list widget, written by the renderer.
     pub list_scroll_offset: usize,
     pub message: String,
-    pub scan_root: std::path::PathBuf,
+    pub scan_root: PathBuf,
     pub confirm_pid: Option<u32>,
     pub quit_stop: bool,
     pub should_quit: bool,
@@ -305,8 +301,7 @@ pub struct App {
 }
 
 impl App {
-    /// Wrap an inventory that was collected elsewhere (e.g. by the startup
-    /// progress worker) in UI state, including the first status line.
+    /// Wrap an inventory collected by the startup progress worker in UI state.
     pub fn from_inventory(cfg: Config, inv: Inventory) -> Self {
         let mut app = Self::with_inventory(cfg, inv);
         app.reattach_sessions_from(&crate::runner::default_manifest_path());
@@ -315,12 +310,12 @@ impl App {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| app.scan_root.to_string_lossy().into_owned());
-        app.message = if app.inv.projects.is_empty() {
-            format!("no Spring Boot app in {dir} - try --root DIR")
+        app.message = if app.inv.projects.is_empty() && app.inv.running.is_empty() {
+            format!("no Spring Boot app in {dir} · try --root DIR")
         } else {
             format!(
-                "{} items · PANES: h/j/k/l pick window, Enter enter, ? help",
-                app.inv.projects.len()
+                "{} service(s) ready · j/k move · Enter start · Tab log · x actions · ? help",
+                app.rows.len()
             )
         };
         app
@@ -335,40 +330,31 @@ impl App {
         }
     }
 
-    /// Build UI state from a pre-built inventory. Keeps the state machine and
-    /// renderer testable without a real filesystem scan.
-    pub fn with_inventory(cfg: Config, inv: Inventory) -> Self {
+    /// Build UI state from a pre-built inventory (immediately focused on Services).
+    pub fn with_inventory(mut cfg: Config, inv: Inventory) -> Self {
+        cfg.normalize();
         let eco_mode = cfg.eco_mode;
         let mut app = Self {
             runner: Runner::new(cfg.log_capacity),
             inv,
-            view: View::All,
-            focus: Focus::List,
-            layer: Layer::Panes,
-            hover: None,
+            view: View::Services,
+            focus: Focus::Services,
+            layout: LayoutMode::Stacked,
             mode: Mode::Normal,
-            prefix_active: false,
-            prefix_char: parse_prefix(&cfg.prefix),
-            show_sidebar: true,
-            show_log: true,
-            zoom: None,
+            zoom: false,
             rows: Vec::new(),
             selected: 0,
-            sidebar_selected: 0,
-            picker_selected: 0,
             filter: String::new(),
-            goto_filter: String::new(),
-            help_scroll: 0,
-            status_filter: None,
             active_jdk: 0,
             jdk_pinned: cfg.preferred_jdk.is_some(),
             active_maven: 0,
             active_config: HashMap::new(),
             eco_mode,
             overrides: HashMap::new(),
-            override_draft: None,
-            yml_picker: None,
-            spring_configs_cache: RefCell::new(HashMap::new()),
+            config_draft: None,
+            profile_picker: None,
+            action_filter: String::new(),
+            action_selected: 0,
             marked_projects: HashSet::new(),
             detached_sessions: Vec::new(),
             port_conflict: None,
@@ -404,17 +390,14 @@ impl App {
         };
         app.pick_default_tools();
         app.rebuild_rows();
-        // Land on the first launchable item: the primary action is Enter -> start.
-        if let Some(i) = app.rows.iter().position(|r| r.group == "PROJECTS") {
-            app.selected = i;
-        }
+        app.sync_log_target();
         app
     }
 
     pub fn is_editing(&self) -> bool {
         matches!(
             self.mode,
-            Mode::Filter | Mode::Goto | Mode::LogSearch | Mode::Override
+            Mode::Filter | Mode::LogSearch | Mode::ActionPalette | Mode::ConfigDrawer
         )
     }
 
@@ -453,8 +436,6 @@ impl App {
         {
             self.active_jdk = i;
         } else {
-            // Prefer a JDK matching the Java version declared by the scanned poms;
-            // an IDE-bundled JBR 25 must not silently run a Java 17 project.
             let want = self
                 .inv
                 .projects
@@ -495,7 +476,7 @@ impl App {
         }
     }
 
-    // ---------------------------------------------------------------- rows
+    // ---------------------------------------------------------------- unified rows
 
     fn match_running_project(&self, app: &RunningApp) -> Option<usize> {
         if let Some(wd) = app.work_dir.as_deref()
@@ -525,7 +506,6 @@ impl App {
             .collect();
 
         if candidates.len() > 1 {
-            // Disambiguate modules sharing a main class by path in cmdline or IDEA <module>.
             if let Some(&pi) = candidates.iter().find(|&&i| {
                 let p_norm = self.inv.projects[i]
                     .path
@@ -578,192 +558,191 @@ impl App {
         })
     }
 
+    fn profile_badge_for_project(&self, pi: usize) -> (String, bool) {
+        let Some(proj) = self.inv.projects.get(pi) else {
+            return ("default".into(), false);
+        };
+        if let Some(ov) = self.overrides.get(&proj.path) {
+            if let Some(ref cfg_file) = ov.config_file {
+                let short = cfg_file
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| cfg_file.display().to_string());
+                if !ov.profiles.trim().is_empty() {
+                    return (format!("{short} ({})", ov.profiles.trim()), true);
+                }
+                return (short, true);
+            }
+            if !ov.profiles.trim().is_empty() {
+                return (ov.profiles.trim().to_string(), true);
+            }
+        }
+        if let Some(cfg) = self.config_of(pi)
+            && !cfg.active_profiles.trim().is_empty()
+        {
+            return (cfg.active_profiles.trim().to_string(), false);
+        }
+        ("default".into(), false)
+    }
+
+    /// Build a unified, deduplicated Services list (live/failed services first, then idle projects).
+    /// Each Spring Boot module appears once with its live runtime state, profile, port, and RAM.
+    fn build_all_service_rows(&self) -> Vec<Row> {
+        let mut live_rows: Vec<Row> = Vec::new();
+        let mut idle_rows: Vec<Row> = Vec::new();
+        let mut represented_projects: HashSet<usize> = HashSet::new();
+
+        // 1. Managed processes started by this TUI (freshest state, including failed/building).
+        let mut managed_list: Vec<_> = self.runner.managed.values().collect();
+        managed_list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.pid.cmp(&b.pid)));
+        for m in managed_list {
+            let pi = self
+                .inv
+                .projects
+                .iter()
+                .position(|p| p.path == m.project_path);
+            if let Some(i) = pi {
+                represented_projects.insert(i);
+            }
+            let matched_sys = self
+                .inv
+                .running
+                .iter()
+                .find(|a| self.managed_matches_running(m, a));
+            let ov_port = pi
+                .and_then(|i| self.overrides.get(&self.inv.projects[i].path))
+                .and_then(|o| o.port);
+            let mut ports = matched_sys.map(|a| a.ports.clone()).unwrap_or_default();
+            let port_overridden = ports.is_empty() && ov_port.is_some();
+            if ports.is_empty()
+                && let Some(p) = ov_port
+            {
+                ports.push(p);
+            }
+            let (profile, profile_overridden) = pi
+                .map(|i| self.profile_badge_for_project(i))
+                .unwrap_or_else(|| ("default".into(), false));
+            let port_conflict = self
+                .port_conflict
+                .as_ref()
+                .is_some_and(|c| Some(c.project_idx) == pi && m.state == RunState::Failed);
+            let label = pi
+                .map(|i| self.inv.projects[i].name.clone())
+                .unwrap_or_else(|| m.label.clone());
+            live_rows.push(Row {
+                kind: RowKind::App {
+                    project: pi,
+                    pid: Some(m.pid),
+                },
+                label,
+                origin: Origin::Idea,
+                state: m.state,
+                building: m.is_building(),
+                profile,
+                profile_overridden,
+                ports,
+                port_overridden,
+                port_conflict,
+                memory_mb: matched_sys.and_then(|a| a.memory_mb),
+                managed: true,
+                detail: format!("pid {} · started {}", m.pid, m.started_at),
+            });
+        }
+
+        // 2. External or detached running Spring Boot JVMs not already represented by managed.
+        for a in &self.inv.running {
+            if self.is_deduped_running_app(a) {
+                continue;
+            }
+            let pi = self.match_running_project(a);
+            if let Some(i) = pi {
+                represented_projects.insert(i);
+            }
+            let (profile, profile_overridden) = pi
+                .map(|i| self.profile_badge_for_project(i))
+                .unwrap_or_else(|| ("-".into(), false));
+            let is_detached = self
+                .detached_sessions
+                .iter()
+                .any(|s| crate::runner::session_matches_running_app(s, a));
+            let label = pi
+                .map(|i| self.inv.projects[i].name.clone())
+                .unwrap_or_else(|| a.name.clone());
+            live_rows.push(Row {
+                kind: RowKind::App {
+                    project: pi,
+                    pid: Some(a.pid),
+                },
+                label,
+                origin: Origin::System,
+                state: RunState::Running,
+                building: false,
+                profile,
+                profile_overridden,
+                ports: a.ports.clone(),
+                port_overridden: false,
+                port_conflict: false,
+                memory_mb: a.memory_mb,
+                managed: is_detached,
+                detail: if is_detached {
+                    format!("pid {} · detached", a.pid)
+                } else {
+                    format!("pid {} · {}", a.pid, a.main_class)
+                },
+            });
+        }
+
+        // 3. Idle projects (not currently running or holding a failed managed entry).
+        for (i, p) in self.inv.projects.iter().enumerate() {
+            if represented_projects.contains(&i) {
+                continue;
+            }
+            let (profile, profile_overridden) = self.profile_badge_for_project(i);
+            let ov_port = self.overrides.get(&p.path).and_then(|o| o.port);
+            let ports = ov_port.into_iter().collect();
+            let cfg_name = self
+                .config_of(i)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "spring-boot:run".into());
+            idle_rows.push(Row {
+                kind: RowKind::App {
+                    project: Some(i),
+                    pid: None,
+                },
+                label: p.name.clone(),
+                origin: p.origin,
+                state: RunState::Idle,
+                building: false,
+                profile,
+                profile_overridden,
+                ports,
+                port_overridden: ov_port.is_some(),
+                port_conflict: false,
+                memory_mb: None,
+                managed: true,
+                detail: format!("{} · {}", p.build.label(), cfg_name),
+            });
+        }
+
+        live_rows.extend(idle_rows);
+        live_rows
+    }
+
     pub fn rebuild_rows(&mut self) {
         let old_key = self.rows.get(self.selected).map(|r| self.row_key(r));
-        let mut rows: Vec<Row> = Vec::new();
-        let view = self.view;
-        let show_running = matches!(view, View::All | View::Running);
-        let show_projects = matches!(view, View::All | View::Projects);
-        let tool_filter: Option<bool> = match view {
-            View::EnvTools => Some(false),
-            View::IdeaTools => Some(true),
-            _ => None,
-        };
-        let show_tools = self.status_filter.is_none()
-            && matches!(view, View::All | View::EnvTools | View::IdeaTools);
-
-        // Managed processes started by this TUI first (they are the freshest state).
-        if show_running {
-            let mut managed_list: Vec<_> = self.runner.managed.values().collect();
-            managed_list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.pid.cmp(&b.pid)));
-            for m in managed_list {
-                let matched_sys = self
-                    .inv
-                    .running
-                    .iter()
-                    .find(|a| self.managed_matches_running(m, a));
-                let ports = matched_sys
-                    .filter(|a| !a.ports.is_empty())
-                    .map(|a| {
-                        format!(
-                            " · :{}",
-                            a.ports
-                                .iter()
-                                .map(u16::to_string)
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    })
-                    .unwrap_or_default();
-                let mem = matched_sys
-                    .and_then(|a| a.memory_mb)
-                    .map(|mb| format!(" · {mb} MB"))
-                    .unwrap_or_default();
-
-                let phase = if m.is_building() {
-                    " · building deps"
-                } else {
-                    ""
-                };
-                rows.push(Row {
-                    kind: RowKind::App {
-                        project: self
-                            .inv
-                            .projects
-                            .iter()
-                            .position(|p| p.path == m.project_path),
-                        pid: Some(m.pid),
-                    },
-                    group: "RUNNING".into(),
-                    label: m.label.clone(),
-                    origin: Origin::Idea,
-                    state: m.state,
-                    detail: format!(
-                        "pid {} · started {} · managed{}{}{}",
-                        m.pid, m.started_at, phase, ports, mem
-                    ),
-                });
-            }
-            for a in &self.inv.running {
-                if self.is_deduped_running_app(a) {
-                    continue;
-                }
-                let ports = if a.ports.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " · :{}",
-                        a.ports
-                            .iter()
-                            .map(u16::to_string)
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    )
-                };
-                let mem = a
-                    .memory_mb
-                    .map(|mb| format!(" · {mb} MB"))
-                    .unwrap_or_default();
-                let detached_tag = if self
-                    .detached_sessions
-                    .iter()
-                    .any(|s| crate::runner::session_matches_running_app(s, a))
-                {
-                    " · detached"
-                } else {
-                    ""
-                };
-                rows.push(Row {
-                    kind: RowKind::App {
-                        project: self.match_running_project(a),
-                        pid: Some(a.pid),
-                    },
-                    group: "RUNNING".into(),
-                    label: a.name.clone(),
-                    origin: Origin::System,
-                    state: RunState::Running,
-                    detail: format!(
-                        "pid {} · {}{}{}{}",
-                        a.pid, a.main_class, detached_tag, ports, mem
-                    ),
-                });
-            }
+        let mut rows = self.build_all_service_rows();
+        if self.view == View::Running {
+            rows.retain(|r| {
+                matches!(
+                    r.state,
+                    RunState::Running | RunState::Starting | RunState::Failed
+                ) || matches!(r.kind, RowKind::App { pid: Some(_), .. })
+            });
         }
-
-        if show_projects {
-            for (i, p) in self.inv.projects.iter().enumerate() {
-                let managed = self.runner.find_by_project(&p.path);
-                let state = managed.map(|m| m.state).unwrap_or(RunState::Idle);
-                let cfg_name = self
-                    .config_of(i)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| "spring-boot:run".into());
-                let ov_badge = self
-                    .overrides
-                    .get(&p.path)
-                    .filter(|ov| !ov.is_empty())
-                    .map(|ov| format!(" [{}] ·", ov.summary()))
-                    .unwrap_or_default();
-                rows.push(Row {
-                    kind: RowKind::App {
-                        project: Some(i),
-                        pid: managed.map(|m| m.pid),
-                    },
-                    group: "PROJECTS".into(),
-                    label: p.name.clone(),
-                    origin: p.origin,
-                    state,
-                    detail: format!(
-                        "{} · {}{} {}",
-                        p.build.label(),
-                        cfg_name,
-                        ov_badge,
-                        p.path.display()
-                    ),
-                });
-            }
-        }
-
-        if show_tools {
-            for (i, j) in self.inv.jdks.iter().enumerate() {
-                if tool_filter.is_some_and(|want_idea| (j.origin == Origin::Idea) != want_idea) {
-                    continue;
-                }
-                rows.push(Row {
-                    kind: RowKind::Jdk(i),
-                    group: "JDK".into(),
-                    label: format!("{} {}", j.name, j.version),
-                    origin: j.origin,
-                    state: RunState::Idle,
-                    detail: j.home.display().to_string(),
-                });
-            }
-            for (i, m) in self.inv.mavens.iter().enumerate() {
-                if tool_filter.is_some_and(|want_idea| (m.origin == Origin::Idea) != want_idea) {
-                    continue;
-                }
-                rows.push(Row {
-                    kind: RowKind::Maven(i),
-                    group: "MAVEN".into(),
-                    label: format!("{} {}", m.name, m.version),
-                    origin: m.origin,
-                    state: RunState::Idle,
-                    detail: m.home.display().to_string(),
-                });
-            }
-        }
-
         let needle = self.filter.trim().to_lowercase();
-        rows.retain(|r| {
-            let status_ok = match r.kind {
-                RowKind::App { .. } => self
-                    .status_filter
-                    .map(|f| f.matches(r.state))
-                    .unwrap_or(true),
-                _ => self.status_filter.is_none(),
-            };
-            status_ok && (needle.is_empty() || r.search_text().to_lowercase().contains(&needle))
-        });
+        if !needle.is_empty() {
+            rows.retain(|r| r.search_text().to_lowercase().contains(&needle));
+        }
         self.rows = rows;
         self.selected = old_key
             .and_then(|k| self.rows.iter().position(|r| self.row_key(r) == k))
@@ -771,81 +750,23 @@ impl App {
             .min(self.rows.len().saturating_sub(1));
     }
 
-    pub fn lines(&self) -> Vec<LineEntry> {
-        let mut out = Vec::with_capacity(self.rows.len() + 4);
-        let mut last = String::new();
-        for (i, r) in self.rows.iter().enumerate() {
-            if r.group != last {
-                out.push(LineEntry {
-                    row: None,
-                    group: r.group.clone(),
-                });
-                last = r.group.clone();
-            }
-            out.push(LineEntry {
-                row: Some(i),
-                group: r.group.clone(),
-            });
-        }
-        out
-    }
-
-    pub fn selected_line(&self) -> Option<usize> {
-        self.lines()
-            .iter()
-            .position(|l| l.row == Some(self.selected))
-    }
-
     pub fn current_row(&self) -> Option<&Row> {
         self.rows.get(self.selected)
     }
 
-    fn running_row_count(&self) -> usize {
-        self.runner.managed.len()
-            + self
-                .inv
-                .running
-                .iter()
-                .filter(|a| !self.is_deduped_running_app(a))
-                .count()
-    }
-
     pub fn view_count(&self, view: View) -> usize {
+        let all = self.build_all_service_rows();
         match view {
-            View::All => {
-                self.running_row_count()
-                    + self.inv.projects.len()
-                    + self.inv.jdks.len()
-                    + self.inv.mavens.len()
-            }
-            View::Running => self.running_row_count(),
-            View::Projects => self.inv.projects.len(),
-            View::EnvTools => {
-                self.inv
-                    .jdks
-                    .iter()
-                    .filter(|j| j.origin != Origin::Idea)
-                    .count()
-                    + self
-                        .inv
-                        .mavens
-                        .iter()
-                        .filter(|m| m.origin != Origin::Idea)
-                        .count()
-            }
-            View::IdeaTools => {
-                self.inv
-                    .jdks
-                    .iter()
-                    .filter(|j| j.origin == Origin::Idea)
-                    .count()
-                    + self
-                        .inv
-                        .mavens
-                        .iter()
-                        .filter(|m| m.origin == Origin::Idea)
-                        .count()
-            }
+            View::Services => all.len(),
+            View::Running => all
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.state,
+                        RunState::Running | RunState::Starting | RunState::Failed
+                    ) || matches!(r.kind, RowKind::App { pid: Some(_), .. })
+                })
+                .count(),
         }
     }
 
@@ -865,6 +786,26 @@ impl App {
             .get(self.active_maven)
             .map(|m| format!("{} ({})", m.name, m.version))
             .unwrap_or_else(|| "PATH mvn".into())
+    }
+
+    pub fn resolved_jdk_label_for_selected(&self) -> String {
+        if let Some(Row {
+            kind: RowKind::App {
+                project: Some(pi), ..
+            },
+            ..
+        }) = self.current_row()
+            && !self.inv.jdks.is_empty()
+            && let Some(cfg) = self.config_of(*pi)
+        {
+            let j = self.resolve_jdk(&self.inv.projects[*pi], cfg);
+            return if self.jdk_pinned {
+                format!("{} (pinned)", j.name)
+            } else {
+                format!("{} (auto)", j.name)
+            };
+        }
+        self.jdk_label()
     }
 
     fn config_key(&self, pi: usize) -> String {
@@ -901,20 +842,6 @@ impl App {
             .unwrap_or_else(|| "-".into())
     }
 
-    pub fn spring_configs_for(&self, pi: usize) -> Vec<SpringConfig> {
-        let Some(proj) = self.inv.projects.get(pi) else {
-            return Vec::new();
-        };
-        if let Some(cached) = self.spring_configs_cache.borrow().get(&proj.path) {
-            return cached.clone();
-        }
-        let discovered = crate::scan::project::discover_spring_configs(&proj.path);
-        self.spring_configs_cache
-            .borrow_mut()
-            .insert(proj.path.clone(), discovered.clone());
-        discovered
-    }
-
     pub fn is_spring_config_active(&self, pi: usize, cfg: &SpringConfig) -> bool {
         let Some(proj) = self.inv.projects.get(pi) else {
             return false;
@@ -934,61 +861,57 @@ impl App {
         }
     }
 
-    /// Returns `(active_label, discovered_count, is_overridden)` for the currently selected project.
-    pub fn current_yml_info(&self) -> Option<(String, usize, bool)> {
-        let pi = self.current_row().and_then(|r| match r.kind {
-            RowKind::App {
-                project: Some(i), ..
-            } => Some(i),
-            _ => None,
-        })?;
-        let proj = self.inv.projects.get(pi)?;
-        let configs = self.spring_configs_for(pi);
-        let count = configs.len().saturating_sub(1);
-        let ov = self.overrides.get(&proj.path);
-        if let Some(o) = ov {
-            if let Some(ref cfg_file) = o.config_file {
-                let label = configs
-                    .iter()
-                    .find(|c| self.is_spring_config_active(pi, c))
-                    .map(|c| c.label.clone())
-                    .unwrap_or_else(|| {
-                        cfg_file
-                            .strip_prefix(&proj.path)
-                            .unwrap_or(cfg_file)
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                    });
-                return Some((label, count, true));
+    /// Preview the effective launch command for the Unified Config Drawer.
+    pub fn preview_config_draft(&self, draft: &ConfigDraft) -> String {
+        let Some(proj) = self.inv.projects.get(draft.project_idx) else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        if proj.build == BuildTool::Maven {
+            if draft.build_mode == BuildMode::Always {
+                parts.push(format!("mvn -pl {} -am install &&", proj.name));
             }
-            if !o.profiles.trim().is_empty() {
-                let label = configs
-                    .iter()
-                    .find(|c| self.is_spring_config_active(pi, c))
-                    .map(|c| c.label.clone())
-                    .unwrap_or_else(|| o.profiles.trim().to_string());
-                return Some((label, count, true));
+            parts.push("mvn spring-boot:run".into());
+            if draft.build_mode == BuildMode::Skip {
+                parts.push("-Dmaven.main.skip=true".into());
+            }
+        } else {
+            parts.push("gradle bootRun".into());
+            if draft.build_mode == BuildMode::Skip {
+                parts.push("-x compileJava".into());
             }
         }
-        let idea_prof = self
-            .config_of(pi)
-            .map(|c| c.active_profiles.trim())
-            .filter(|s| !s.is_empty());
-        if let Some(p) = idea_prof {
-            return Some((p.to_string(), count, false));
+        if !draft.profiles.trim().is_empty() {
+            parts.push(format!(
+                "-Dspring.profiles.active={}",
+                draft.profiles.trim()
+            ));
         }
-        let default_label = configs
-            .first()
-            .map(|c| c.label.clone())
-            .unwrap_or_else(|| "default".to_string());
-        Some((default_label, count, false))
+        if !draft.config_file.trim().is_empty() {
+            parts.push(format!(
+                "--spring.config.additional-location=file:{}",
+                draft.config_file.trim()
+            ));
+        }
+        if !draft.port.trim().is_empty() {
+            parts.push(format!("--server.port={}", draft.port.trim()));
+        }
+        if draft.eco_mode {
+            parts.push("-Xms64m -Xmx256m -XX:TieredStopAtLevel=1".into());
+        }
+        if !draft.vm_options.trim().is_empty() {
+            parts.push(draft.vm_options.trim().to_string());
+        }
+        if !draft.extra_args.trim().is_empty() {
+            parts.push(draft.extra_args.trim().to_string());
+        }
+        parts.join(" ")
     }
 
+    // ---------------------------------------------------------------- log streams
+
     pub fn find_log_file_for_row(&self, row: &Row) -> Option<PathBuf> {
-        let (project, pid) = match row.kind {
-            RowKind::App { project, pid } => (project, pid),
-            _ => return None,
-        };
+        let RowKind::App { project, pid } = row.kind;
         let key = (project, pid);
         if let Some((checked_at, cached)) = self.log_file_cache.borrow().get(&key)
             && checked_at.elapsed() < Duration::from_secs(2)
@@ -1036,36 +959,28 @@ impl App {
         found
     }
 
-    /// The stream the LOG pane renders. The selected row wins, so moving the
-    /// cursor over a RUNNING entry switches the pane immediately; the pid match
-    /// keeps two launch configs of the same module apart. Rows that carry their
-    /// own pid never borrow `selected_log_id` from another service if no stream
-    /// is found; only idle projects and toolchain rows keep the previous stream
-    /// so browsing them does not blank the pane.
     pub fn current_log_id(&self) -> Option<String> {
         let row = self.current_row();
         let row_has_pid = matches!(
             row.map(|r| &r.kind),
             Some(RowKind::App { pid: Some(_), .. })
         );
-        let from_row = row.and_then(|row| match row.kind {
-            RowKind::App { project, pid } => {
-                if let Some(pid) = pid {
-                    if let Some(m) = self.runner.find_by_pid(pid) {
-                        return Some(m.id.clone());
-                    }
-                    return self
-                        .find_log_file_for_row(row)
-                        .map(|p| format!("file://{}", p.display()));
-                }
-                if let Some(pi) = project
-                    && let Some(m) = self.runner.find_by_project(&self.inv.projects[pi].path)
-                {
+        let from_row = row.and_then(|row| {
+            let RowKind::App { project, pid } = row.kind;
+            if let Some(pid) = pid {
+                if let Some(m) = self.runner.find_by_pid(pid) {
                     return Some(m.id.clone());
                 }
-                None
+                return self
+                    .find_log_file_for_row(row)
+                    .map(|p| format!("file://{}", p.display()));
             }
-            _ => None,
+            if let Some(pi) = project
+                && let Some(m) = self.runner.find_by_project(&self.inv.projects[pi].path)
+            {
+                return Some(m.id.clone());
+            }
+            None
         });
         if row_has_pid {
             return from_row;
@@ -1080,8 +995,7 @@ impl App {
 
     fn active_log_pid(&self) -> Option<u32> {
         match self.current_row().map(|r| &r.kind) {
-            Some(RowKind::App { pid, .. }) if pid.is_some() => *pid,
-            Some(RowKind::App { .. }) => self.selected_log_pid,
+            Some(RowKind::App { pid: Some(p), .. }) => Some(*p),
             _ => self.selected_log_pid,
         }
     }
@@ -1094,9 +1008,6 @@ impl App {
         let mut peers = Vec::new();
         let mut seen_pids = Vec::new();
         for r in &self.rows {
-            if r.group != "RUNNING" {
-                continue;
-            }
             let RowKind::App {
                 project,
                 pid: Some(pid),
@@ -1283,8 +1194,6 @@ impl App {
         self.runner.log_len(id)
     }
 
-    /// Build a single-frame snapshot of the active log stream so DETAIL and LOG
-    /// renderers share one read/filter pass instead of repeating it three times.
     pub fn active_log_snapshot(&self) -> Option<ActiveLogSnapshot> {
         let id = self.current_log_id()?;
         let pid = if id.starts_with("file://") {
@@ -1307,37 +1216,159 @@ impl App {
         })
     }
 
-    // ---------------------------------------------------------------- actions
+    // ---------------------------------------------------------------- context action palette
+
+    pub fn palette_actions(&self) -> Vec<PaletteAction> {
+        let mut items = Vec::new();
+        let svc_name = self
+            .current_row()
+            .map(|r| r.label.clone())
+            .unwrap_or_else(|| "service".into());
+
+        // Pin port-conflict resolver right at the top when active!
+        if let Some(c) = &self.port_conflict {
+            items.push(PaletteAction {
+                kind: PaletteActionKind::ResolvePortConflict,
+                title: format!(
+                    "Kill port :{} ({}, pid {}) & Retry {}",
+                    c.port, c.blocker_name, c.blocker_pid, c.project_name
+                ),
+                desc: "Detected PortInUseException — kill blocker and relaunch immediately".into(),
+                badge: "FIX",
+                pinned: true,
+            });
+        }
+
+        items.push(PaletteAction {
+            kind: PaletteActionKind::ForceRebuildLaunch,
+            title: format!("Force Rebuild & Launch ({svc_name})"),
+            desc: "Run full Maven reactor install + compile before starting".into(),
+            badge: "BUILD",
+            pinned: false,
+        });
+        items.push(PaletteAction {
+            kind: PaletteActionKind::FastLaunch,
+            title: format!("Fast Launch — Skip Compile ({svc_name})"),
+            desc: "Skip compilation once (auto-falls back if classes are missing)".into(),
+            badge: "FAST",
+            pinned: false,
+        });
+        if let Some(port) = self.selected_service_port() {
+            items.push(PaletteAction {
+                kind: PaletteActionKind::OpenBrowser,
+                title: format!("Open in Browser (http://localhost:{port})"),
+                desc: "Launch default web browser at the service listening port".into(),
+                badge: "WEB",
+                pinned: false,
+            });
+        }
+        items.push(PaletteAction {
+            kind: PaletteActionKind::ToggleEco,
+            title: format!(
+                "{} JVM Eco Mode (-Xmx256m, C1 fast startup)",
+                if self.eco_mode { "Disable" } else { "Enable" }
+            ),
+            desc: "Low-memory JVM preset for running multiple microservices locally".into(),
+            badge: if self.eco_mode { "ON" } else { "OFF" },
+            pinned: false,
+        });
+        let cur_build = self.cfg.effective_build_mode();
+        items.push(PaletteAction {
+            kind: PaletteActionKind::CycleBuildMode,
+            title: format!(
+                "Cycle Build Mode (now: {} -> {})",
+                cur_build.label(),
+                cur_build.next().label()
+            ),
+            desc: "Switch default launch build strategy: auto | skip | always".into(),
+            badge: "BUILD",
+            pinned: false,
+        });
+        items.push(PaletteAction {
+            kind: PaletteActionKind::ToggleLayout,
+            title: format!(
+                "Toggle Layout (now: {} -> {})",
+                self.layout.label(),
+                self.layout.toggle().label()
+            ),
+            desc: "Switch between top/bottom Stacked and side-by-side Split panes".into(),
+            badge: "VIEW",
+            pinned: false,
+        });
+        items.push(PaletteAction {
+            kind: PaletteActionKind::SaveLog,
+            title: format!("Export Current Log ({svc_name}.log)"),
+            desc: "Save active log stream as plain text to temp tspb-logs/ directory".into(),
+            badge: "LOG",
+            pinned: false,
+        });
+        items.push(PaletteAction {
+            kind: PaletteActionKind::InsertBlankLine,
+            title: "Insert Blank Separator Line in Log".into(),
+            desc: "Append an empty line at the tail of the active log stream".into(),
+            badge: "LOG",
+            pinned: false,
+        });
+        items.push(PaletteAction {
+            kind: PaletteActionKind::ClearLog,
+            title: "Clear Current Log".into(),
+            desc: "Clear buffered lines in the active log pane".into(),
+            badge: "LOG",
+            pinned: false,
+        });
+        items.push(PaletteAction {
+            kind: PaletteActionKind::Rescan,
+            title: "Rescan Repository & Toolchains".into(),
+            desc: "Asynchronously rediscover JDKs, Mavens, Spring modules, and processes".into(),
+            badge: "SCAN",
+            pinned: false,
+        });
+        if !self.marked_projects.is_empty() {
+            items.push(PaletteAction {
+                kind: PaletteActionKind::ClearMarks,
+                title: format!("Clear All Marked Services ({})", self.marked_projects.len()),
+                desc: "Remove multi-select checkmarks".into(),
+                badge: "MARK",
+                pinned: false,
+            });
+        }
+        items.push(PaletteAction {
+            kind: PaletteActionKind::StopAllAndQuit,
+            title: "Stop All Managed Services & Quit (Q)".into(),
+            desc: "Terminate every process launched by tspb and exit".into(),
+            badge: "QUIT",
+            pinned: false,
+        });
+
+        let needle = self.action_filter.trim().to_lowercase();
+        if needle.is_empty() {
+            items
+        } else {
+            items
+                .into_iter()
+                .filter(|a| {
+                    a.title.to_lowercase().contains(&needle)
+                        || a.desc.to_lowercase().contains(&needle)
+                        || a.badge.to_lowercase().contains(&needle)
+                })
+                .collect()
+        }
+    }
+
+    // ---------------------------------------------------------------- main action dispatch
 
     pub fn handle(&mut self, action: Action) {
-        // Key-up / auto-repeat pseudo-events are not user input: dropping them
-        // here keeps one keystroke = one action and leaves a pending prefix intact.
         if action == Action::Ignored {
             return;
         }
-        if action != Action::Prefix {
-            self.prefix_active = false;
-        }
-        // Overlays keep classic relative navigation: inside a picker / help /
-        // goto panel a Vim key simply means "move one line in that overlay".
-        let action = if self.mode != Mode::Normal {
-            match action {
-                Action::Vim('j') | Action::Vim('l') => Action::Move(1),
-                Action::Vim('k') | Action::Vim('h') => Action::Move(-1),
-                other => other,
-            }
-        } else {
-            action
-        };
         match self.mode {
             Mode::Normal => self.handle_normal(action),
             Mode::Filter => self.handle_filter(action),
             Mode::LogSearch => self.handle_log_search(action),
-            Mode::Goto => self.handle_goto(action),
+            Mode::ProfilePicker => self.handle_profile_picker(action),
+            Mode::ConfigDrawer => self.handle_config_drawer(action),
+            Mode::ActionPalette => self.handle_action_palette(action),
             Mode::Help => self.handle_help(action),
-            Mode::JdkPicker | Mode::MavenPicker | Mode::ConfigPicker => self.handle_picker(action),
-            Mode::YmlPicker => self.handle_yml_picker(action),
-            Mode::Override => self.handle_override(action),
             Mode::ConfirmStop | Mode::ConfirmQuit | Mode::ConfirmKillPort => {
                 self.handle_confirm(action)
             }
@@ -1346,96 +1377,9 @@ impl App {
     }
 
     fn handle_normal(&mut self, action: Action) {
-        // ---- layer-aware navigation: the same key means different things in
-        // PANES (pick a window) and CONTENT (move inside that window). --------
+        // ---- Global actions (consistent everywhere) ----
         match action {
-            // One key, no prefix: full screen the window you are in (CONTENT) or
-            // the one you highlighted (PANES). Nothing targeted -> nothing to do.
-            Action::Vim('z') if self.hover.is_some() => return self.toggle_zoom(),
-            Action::Vim(c) => return self.navigate(c),
-            Action::Move(d) => return self.navigate_move(d),
-            Action::Enter => {
-                if self.layer == Layer::Panes {
-                    self.enter_pane(self.hover.unwrap_or(Focus::List));
-                } else if self.is_log_content() {
-                    self.insert_log_blank_line();
-                } else {
-                    self.primary_action();
-                }
-                return;
-            }
-            Action::Esc => return self.escape(),
-            Action::Focus(n) => {
-                let f = match n {
-                    0 => Focus::Sidebar,
-                    2 => Focus::Log,
-                    _ => Focus::List,
-                };
-                return self.enter_pane(f);
-            }
-            Action::CopyMode => {
-                self.enter_pane(Focus::Log);
-                self.message =
-                    "LOG: j/k scroll · v select · y yank · Y all · G tail · Esc panes".into();
-                return;
-            }
-            Action::Visual if self.is_log_content() => return self.toggle_visual(),
-            Action::CopyLine | Action::CopyAll if self.is_log_content() => {
-                return self.copy_log(action == Action::CopyAll);
-            }
-            Action::ClearLog if self.is_log_content() => return self.clear_log(),
-            Action::FilterMode if self.is_log_content() => {
-                self.mode = Mode::LogSearch;
-                self.log_search.clear();
-                return;
-            }
-            Action::SearchNext if self.is_log_content() => return self.step_log_search(1),
-            Action::SearchPrev if self.is_log_content() => return self.step_log_search(-1),
-            Action::CycleLogLevel if self.is_log_content() => return self.cycle_log_level(),
-            Action::NextError if self.is_log_content() => return self.step_log_error(1),
-            Action::PrevError if self.is_log_content() => return self.step_log_error(-1),
-            Action::SaveLog if self.is_log_content() => return self.save_log_to_file(),
-            Action::Goto | Action::Home if self.is_log_content() => {
-                return self.log_jump(0, false);
-            }
-            Action::End if self.is_log_content() => {
-                let last = self.log_len().saturating_sub(1);
-                return self.log_jump(last, true);
-            }
-            Action::PageDown | Action::PageUp if self.is_log_content() => {
-                return self.log_page(if action == Action::PageDown { 1 } else { -1 });
-            }
-            Action::PageDown | Action::PageUp => {
-                return self.navigate_move(if action == Action::PageDown { 10 } else { -10 });
-            }
-            Action::Home => {
-                if self.layer == Layer::Content && self.focus == Focus::Sidebar {
-                    self.set_view(View::ALL[0]);
-                } else {
-                    self.select_row(0);
-                }
-                return;
-            }
-            Action::End => {
-                if self.layer == Layer::Content && self.focus == Focus::Sidebar {
-                    if let Some(&last) = View::ALL.last() {
-                        self.set_view(last);
-                    }
-                } else {
-                    let last = self.rows.len().saturating_sub(1);
-                    self.select_row(last);
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        // ---- global / item actions (available in either layer) --------------
-        match action {
-            // `handle` already returns early for Ignored; this arm only keeps
-            // the exhaustive match honest.
-            Action::None | Action::Ignored => {}
-            Action::Prefix => self.prefix_active = true,
+            Action::None | Action::Ignored => return,
             Action::Quit(stop) => {
                 if stop && !self.runner.managed.is_empty() {
                     self.quit_stop = true;
@@ -1443,230 +1387,202 @@ impl App {
                 } else {
                     self.should_quit = true;
                 }
+                return;
+            }
+            Action::SwitchPane | Action::Tab | Action::BackTab => {
+                self.switch_focus();
+                return;
+            }
+            Action::ViewTab(idx) => {
+                if let Some(&v) = View::ALL.get(idx) {
+                    self.set_view(v);
+                }
+                return;
+            }
+            Action::Zoom => {
+                self.zoom = !self.zoom;
+                self.message = if self.zoom {
+                    format!("{} full screen · press z to restore", self.focus.label())
+                } else {
+                    "split view restored".into()
+                };
+                return;
             }
             Action::Help => {
                 self.mode = Mode::Help;
-                self.help_scroll = 0;
+                return;
             }
-            Action::Goto => {
-                self.mode = Mode::Goto;
-                self.goto_filter.clear();
-                self.picker_selected = self.selected;
+            Action::Palette => {
+                self.open_action_palette();
+                return;
             }
-            Action::FilterMode => {
-                self.mode = Mode::Filter;
-                self.filter.clear();
+            Action::Mouse(m) => {
+                self.handle_mouse(m);
+                return;
             }
-            Action::Move(d) => self.move_selection(d),
-            Action::PageDown => self.move_selection(10),
-            Action::PageUp => self.move_selection(-10),
-            Action::Home => {
-                self.select_row(0);
-            }
-            Action::End => {
-                let last = self.rows.len().saturating_sub(1);
-                self.select_row(last);
-            }
-            Action::Enter => self.primary_action(),
-            Action::Esc => {
-                self.filter.clear();
-                self.status_filter = None;
-                self.message.clear();
-                self.zoom = None;
-                self.rebuild_rows();
-            }
-            Action::FilterBackspace => {
-                if !self.filter.is_empty() {
-                    self.filter.pop();
-                    self.rebuild_rows();
-                }
-            }
-            Action::StatusFilter(c) => {
-                if c == 'a' {
-                    self.status_filter = None;
-                } else {
-                    let f = StatusFilter::from_key(c).unwrap();
-                    self.status_filter = if self.status_filter == Some(f) {
-                        None
-                    } else {
-                        Some(f)
-                    };
-                }
-                self.rebuild_rows();
-            }
-            Action::Stop => self.stop_selected(),
-            Action::Restart => self.restart_selected(),
-            Action::ForceBuildLaunch => self.force_build_selected(),
-            Action::FastLaunch => self.fast_launch_selected(),
-            Action::Refresh => self.request_rescan(),
-            Action::ToggleEco => {
-                self.eco_mode = !self.eco_mode;
-                self.cfg.eco_mode = self.eco_mode;
-                self.message = format!(
-                    "JVM Eco mode {} (-Xms64m -Xmx256m -XX:TieredStopAtLevel=1)",
-                    if self.eco_mode { "ON" } else { "OFF" }
-                );
-            }
-            Action::OverrideModal => self.open_override_modal(),
-            Action::OpenBrowser => self.open_browser_selected(),
-            Action::ToggleMark => self.toggle_mark_selected(),
-            Action::ClearMarks => {
-                if !self.marked_projects.is_empty() {
-                    self.marked_projects.clear();
-                    self.message = "cleared all marked projects".into();
-                }
-            }
-            Action::ResolvePortConflict => self.open_port_conflict_resolver(),
-            Action::SaveLog => self.save_log_to_file(),
-            Action::CycleLogLevel => self.cycle_log_level(),
-            Action::Focus(n) => self.set_focus(n),
-            Action::ToggleSidebar => {
-                self.show_sidebar = !self.show_sidebar;
-                if !self.show_sidebar {
-                    if self.focus == Focus::Sidebar {
-                        self.reset_hidden_focus(Focus::List);
-                    } else if self.zoom == Some(Focus::Sidebar) {
-                        self.zoom = None;
-                    }
-                }
-            }
-            Action::ToggleLog => self.toggle_log_pane(),
-            Action::CloseLog => {
-                if self.show_log {
-                    self.toggle_log_pane();
-                }
-            }
-            Action::Zoom => self.toggle_zoom(),
-            Action::NextView => self.shift_view(1),
-            Action::PrevView => self.shift_view(-1),
-            Action::View(i) => {
-                if let Some(v) = View::ALL.get(i) {
-                    self.set_view(*v);
-                }
-            }
-            Action::JdkPicker => {
-                if self.inv.jdks.is_empty() {
-                    self.message = "no JDK found - press r to rescan".into();
-                } else {
-                    self.mode = Mode::JdkPicker;
-                    self.picker_selected = self.active_jdk;
-                }
-            }
-            Action::MavenPicker => {
-                if self.inv.mavens.is_empty() {
-                    self.message = "no Maven found - press r to rescan".into();
-                } else {
-                    self.mode = Mode::MavenPicker;
-                    self.picker_selected = self.active_maven;
-                }
-            }
-            Action::ConfigPicker => {
-                if self.current_config_count() > 1 {
-                    self.mode = Mode::ConfigPicker;
-                    self.picker_selected = self
-                        .current_row()
-                        .and_then(|r| match r.kind {
-                            RowKind::App {
-                                project: Some(pi), ..
-                            } => Some(self.config_index(pi)),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                } else {
-                    self.message = "only one launch configuration for this project".into();
-                }
-            }
-            Action::YmlPicker => self.open_yml_picker(),
-            Action::NextConfig => {
-                let n = self.current_config_count();
-                if n > 1
-                    && let Some(pi) = self.current_row().and_then(|r| match r.kind {
-                        RowKind::App {
-                            project: Some(i), ..
-                        } => Some(i),
-                        _ => None,
-                    })
-                {
-                    let next = (self.config_index(pi) + 1) % n;
-                    self.active_config.insert(self.config_key(pi), next);
-                    self.rebuild_rows();
-                    self.message = format!(
-                        "launch config: {}",
-                        self.config_of(pi)
-                            .map(|c| c.name.clone())
-                            .unwrap_or_default()
-                    );
-                }
-            }
-            Action::CopyMode => {
-                self.show_log = true;
-                self.focus = Focus::Log;
-                self.log_follow = false;
-                self.message = "log scroll mode - PgUp/PgDn, End to follow".into();
-            }
-            Action::Mouse(m) => self.handle_mouse(m),
-            Action::FilterChar(_) | Action::FilterClear | Action::MoveHorizontal(_) => {}
-            Action::SearchNext | Action::SearchPrev => {
-                self.message = "log search navigation needs the LOG window (/ to search)".into();
-            }
-            Action::NextError | Action::PrevError => {
-                self.message = "error jump (]/[) works inside the LOG window".into();
-            }
-            // The actions below were already handled by the layer-aware match
-            // above when relevant; these arms keep the match exhaustive and give
-            // `v` its old "toggle the log pane" meaning outside the LOG window.
-            Action::Vim(_) => {}
-            Action::Visual => self.toggle_log_pane(),
-            Action::CopyLine | Action::CopyAll => {
-                self.message = "yank needs the LOG window - pick LOG with j, then Enter".into();
-            }
-            Action::ClearLog => {
-                self.message =
-                    "clear needs the LOG window - pick LOG with j, then Enter (or right-click LOG)"
-                        .into();
-            }
+            _ => {}
+        }
+
+        // ---- Pane-specific intuitive actions ----
+        match self.focus {
+            Focus::Services => self.handle_services_action(action),
+            Focus::Log => self.handle_log_action(action),
         }
     }
 
-    fn handle_filter(&mut self, action: Action) {
-        match action {
-            Action::FilterChar(c) => {
-                self.filter.push(c);
-                self.rebuild_rows();
+    fn switch_focus(&mut self) {
+        self.visual_anchor = None;
+        self.focus = match self.focus {
+            Focus::Services => {
+                if self.log_follow {
+                    self.log_cursor = self.log_len().saturating_sub(1);
+                }
+                self.sync_log_view();
+                Focus::Log
             }
-            Action::FilterBackspace => {
+            Focus::Log => Focus::Services,
+        };
+    }
+
+    fn handle_services_action(&mut self, action: Action) {
+        match action {
+            Action::Move(d) => {
+                let next = clamp_move(self.selected, d, self.rows.len());
+                self.select_row(next);
+            }
+            Action::MoveHorizontal(d) => {
+                let cur = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0) as i32;
+                let n = View::ALL.len() as i32;
+                let next = (cur + d).rem_euclid(n) as usize;
+                self.set_view(View::ALL[next]);
+            }
+            Action::PageDown => {
+                let next = clamp_move(self.selected, 10, self.rows.len());
+                self.select_row(next);
+            }
+            Action::PageUp => {
+                let next = clamp_move(self.selected, -10, self.rows.len());
+                self.select_row(next);
+            }
+            Action::Home => self.select_row(0),
+            Action::End => self.select_row(self.rows.len().saturating_sub(1)),
+            Action::Enter => self.primary_action(),
+            Action::Stop => self.stop_selected(),
+            Action::Restart => self.restart_selected(),
+            Action::ProfilePicker => self.open_profile_picker(),
+            Action::ConfigOrClear => self.open_config_drawer(),
+            Action::ToggleMark => self.toggle_mark_selected(),
+            Action::Search => {
+                self.mode = Mode::Filter;
+                self.filter.clear();
+            }
+            Action::Backspace if !self.filter.is_empty() => {
                 self.filter.pop();
                 self.rebuild_rows();
             }
-            Action::FilterClear => {
+            Action::Esc => {
+                self.filter.clear();
+                self.marked_projects.clear();
+                self.zoom = false;
+                self.message.clear();
+                self.rebuild_rows();
+            }
+            Action::ClearLog => self.clear_log(),
+            Action::SaveLog => self.save_log_to_file(),
+            Action::CycleLogLevel => self.cycle_log_level(),
+            _ => {}
+        }
+    }
+
+    fn handle_log_action(&mut self, action: Action) {
+        match action {
+            Action::Move(d) => self.log_step(d),
+            Action::MoveHorizontal(d) => self.log_page(d),
+            Action::PageDown => self.log_page(1),
+            Action::PageUp => self.log_page(-1),
+            Action::Home => self.log_jump(0, false),
+            Action::End => {
+                let last = self.log_len().saturating_sub(1);
+                self.log_jump(last, true);
+            }
+            Action::Enter => self.insert_log_blank_line(),
+            Action::Search => {
+                self.mode = Mode::LogSearch;
+                self.log_search.clear();
+            }
+            Action::SearchNext => self.step_log_search(1),
+            Action::SearchPrev => self.step_log_search(-1),
+            Action::CycleLogLevel => self.cycle_log_level(),
+            Action::NextError => self.step_log_error(1),
+            Action::PrevError => self.step_log_error(-1),
+            Action::Visual => self.toggle_visual(),
+            Action::CopyLine => self.copy_log(false),
+            Action::CopyAll => self.copy_log(true),
+            Action::ConfigOrClear | Action::ClearLog => self.clear_log(),
+            Action::SaveLog => self.save_log_to_file(),
+            Action::Stop => self.stop_selected(),
+            Action::Restart => self.restart_selected(),
+            Action::ProfilePicker => self.open_profile_picker(),
+            Action::Esc => {
+                if self.visual_anchor.is_some() {
+                    self.visual_anchor = None;
+                    self.message = "visual selection cancelled".into();
+                } else if !self.log_search.is_empty() {
+                    self.log_search.clear();
+                    self.message = "log search cleared".into();
+                } else {
+                    self.focus = Focus::Services;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- modal handlers
+
+    fn handle_filter(&mut self, action: Action) {
+        match action {
+            Action::Char(c) => {
+                self.filter.push(c);
+                self.rebuild_rows();
+            }
+            Action::Backspace => {
+                self.filter.pop();
+                self.rebuild_rows();
+            }
+            Action::ClearInput => {
                 self.filter.clear();
                 self.rebuild_rows();
             }
-            Action::Enter | Action::Esc => {
-                if action == Action::Esc {
-                    self.filter.clear();
-                    self.rebuild_rows();
-                }
+            Action::Move(d) => {
+                let next = clamp_move(self.selected, d, self.rows.len());
+                self.select_row(next);
+            }
+            Action::Enter => {
                 self.mode = Mode::Normal;
             }
-            Action::Move(_) => {}
+            Action::Esc => {
+                self.filter.clear();
+                self.rebuild_rows();
+                self.mode = Mode::Normal;
+            }
             _ => {}
         }
     }
 
     fn handle_log_search(&mut self, action: Action) {
         match action {
-            Action::FilterChar(c) => {
+            Action::Char(c) => {
                 self.log_search.push(c);
                 self.jump_to_latest_log_match();
             }
-            Action::FilterBackspace => {
+            Action::Backspace => {
                 self.log_search.pop();
                 if !self.log_search.is_empty() {
                     self.jump_to_latest_log_match();
                 }
             }
-            Action::FilterClear => {
+            Action::ClearInput => {
                 self.log_search.clear();
             }
             Action::Enter => {
@@ -1687,88 +1603,323 @@ impl App {
         }
     }
 
-    fn handle_override(&mut self, action: Action) {
-        let Some(mut draft) = self.override_draft.take() else {
+    fn open_profile_picker(&mut self) {
+        let Some(pi) = self.current_row().and_then(|r| match r.kind {
+            RowKind::App {
+                project: Some(i), ..
+            } => Some(i),
+            _ => None,
+        }) else {
+            self.message = "select a project service first to switch profile/yml".into();
+            return;
+        };
+        let proj = &self.inv.projects[pi];
+        let items = crate::scan::project::discover_spring_configs(&proj.path);
+        let selected = items
+            .iter()
+            .position(|c| self.is_spring_config_active(pi, c))
+            .unwrap_or(0);
+        self.profile_picker = Some(ProfilePickerState {
+            project_idx: pi,
+            project_name: proj.name.clone(),
+            items,
+            selected,
+        });
+        self.mode = Mode::ProfilePicker;
+    }
+
+    pub fn apply_spring_config(&mut self, pi: usize, chosen: &SpringConfig) {
+        let Some(proj) = self.inv.projects.get(pi) else {
+            return;
+        };
+        let mut ov = self.overrides.get(&proj.path).cloned().unwrap_or_default();
+        match &chosen.kind {
+            SpringConfigKind::Default => {
+                ov.profiles.clear();
+                ov.config_file = None;
+            }
+            SpringConfigKind::Profile(p) => {
+                ov.profiles = p.clone();
+                ov.config_file = None;
+            }
+            SpringConfigKind::ConfigFile { path, profile } => {
+                ov.config_file = Some(path.clone());
+                ov.profiles = profile.clone().unwrap_or_default();
+            }
+        }
+        let proj_name = proj.name.clone();
+        if ov.is_empty() {
+            self.overrides.remove(&proj.path);
+            self.message = format!("profile for {proj_name} -> {} (default)", chosen.label);
+        } else {
+            self.overrides.insert(proj.path.clone(), ov);
+            self.message = format!(
+                "profile for {proj_name} -> {} · press r to restart",
+                chosen.label
+            );
+        }
+        self.rebuild_rows();
+    }
+
+    fn launch_after_profile_pick(&mut self, pi: usize) {
+        if let Some(Row {
+            kind: RowKind::App { pid: Some(pid), .. },
+            ..
+        }) = self.current_row()
+            && self.runner.find_by_pid(*pid).is_none()
+        {
+            self.message = "profile saved · external process must be stopped first (s)".into();
+            return;
+        }
+        let path = self.inv.projects[pi].path.clone();
+        if let Some(m) = self.runner.find_by_project(&path)
+            && matches!(m.state, RunState::Starting | RunState::Running)
+        {
+            let id = m.id.clone();
+            let _ = self.stop_managed(&id);
+        }
+        if let Err(e) = self.launch_project(pi) {
+            self.message = format!("launch failed: {e:#}");
+        }
+    }
+
+    fn handle_profile_picker(&mut self, action: Action) {
+        let Some(mut picker) = self.profile_picker.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let n = picker.items.len();
+        match action {
+            Action::Move(d) => {
+                picker.selected = clamp_move(picker.selected, d, n);
+                self.profile_picker = Some(picker);
+            }
+            Action::PageDown => {
+                picker.selected = clamp_move(picker.selected, 8, n);
+                self.profile_picker = Some(picker);
+            }
+            Action::PageUp => {
+                picker.selected = clamp_move(picker.selected, -8, n);
+                self.profile_picker = Some(picker);
+            }
+            Action::Home => {
+                picker.selected = 0;
+                self.profile_picker = Some(picker);
+            }
+            Action::End => {
+                picker.selected = n.saturating_sub(1);
+                self.profile_picker = Some(picker);
+            }
+            Action::Enter => {
+                if let Some(chosen) = picker.items.get(picker.selected) {
+                    self.apply_spring_config(picker.project_idx, chosen);
+                }
+                self.mode = Mode::Normal;
+            }
+            Action::Restart => {
+                let pi = picker.project_idx;
+                if let Some(chosen) = picker.items.get(picker.selected) {
+                    self.apply_spring_config(pi, chosen);
+                }
+                self.mode = Mode::Normal;
+                self.launch_after_profile_pick(pi);
+            }
+            Action::ConfigOrClear => {
+                self.mode = Mode::Normal;
+                self.open_config_drawer();
+            }
+            Action::Esc => {
+                self.mode = Mode::Normal;
+            }
+            _ => {
+                self.profile_picker = Some(picker);
+            }
+        }
+    }
+
+    fn open_config_drawer(&mut self) {
+        let Some(pi) = self.current_row().and_then(|r| match r.kind {
+            RowKind::App {
+                project: Some(i), ..
+            } => Some(i),
+            _ => None,
+        }) else {
+            self.message = "select a project service first to edit run configuration".into();
+            return;
+        };
+        let proj = &self.inv.projects[pi];
+        let existing = self.overrides.get(&proj.path).cloned().unwrap_or_default();
+        let discovered_profiles = crate::scan::project::discover_spring_profiles(&proj.path);
+        let config_file = existing
+            .config_file
+            .as_ref()
+            .map(|p| {
+                p.strip_prefix(&proj.path)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .unwrap_or_default();
+        self.config_draft = Some(ConfigDraft {
+            project_idx: pi,
+            project_name: proj.name.clone(),
+            field: 0,
+            profiles: existing.profiles,
+            config_file,
+            port: existing.port.map(|p| p.to_string()).unwrap_or_default(),
+            jdk_choice: self.jdk_pinned.then_some(self.active_jdk),
+            maven_idx: self.active_maven,
+            config_idx: self.config_index(pi),
+            build_mode: self.cfg.effective_build_mode(),
+            eco_mode: self.eco_mode,
+            vm_options: existing.vm_options,
+            extra_args: existing.extra_args,
+            discovered_profiles,
+            chip_cursor: 0,
+        });
+        self.mode = Mode::ConfigDrawer;
+    }
+
+    fn cycle_config_selector(&mut self, draft: &mut ConfigDraft, dir: i32) {
+        match draft.field {
+            0 if !draft.discovered_profiles.is_empty() => {
+                let len = draft.discovered_profiles.len() as i32;
+                let next = (draft.chip_cursor as i32 + dir).rem_euclid(len) as usize;
+                draft.chip_cursor = next;
+                let chosen = &draft.discovered_profiles[next];
+                toggle_csv_token(&mut draft.profiles, chosen);
+            }
+            3 if !self.inv.jdks.is_empty() => {
+                // Cycles: None (Auto) -> 0 -> 1 -> ... -> n-1 -> None
+                let n = self.inv.jdks.len();
+                let total = (n + 1) as i32;
+                let cur = draft.jdk_choice.map(|i| i as i32 + 1).unwrap_or(0);
+                let next = (cur + dir).rem_euclid(total);
+                draft.jdk_choice = if next == 0 {
+                    None
+                } else {
+                    Some((next - 1) as usize)
+                };
+            }
+            4 if !self.inv.mavens.is_empty() => {
+                let len = self.inv.mavens.len() as i32;
+                draft.maven_idx = (draft.maven_idx as i32 + dir).rem_euclid(len) as usize;
+            }
+            5 => {
+                let n = self
+                    .inv
+                    .projects
+                    .get(draft.project_idx)
+                    .map(|p| p.launch_configs.len())
+                    .unwrap_or(0);
+                if n > 1 {
+                    draft.config_idx =
+                        (draft.config_idx as i32 + dir).rem_euclid(n as i32) as usize;
+                }
+            }
+            6 => {
+                draft.build_mode = if dir >= 0 {
+                    draft.build_mode.next()
+                } else {
+                    draft.build_mode.prev()
+                };
+            }
+            7 => {
+                draft.eco_mode = !draft.eco_mode;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_config_drawer(&mut self, action: Action) {
+        let Some(mut draft) = self.config_draft.take() else {
             self.mode = Mode::Normal;
             return;
         };
         match action {
-            Action::NextConfig | Action::Move(1) => {
-                draft.field = (draft.field + 1) % 5;
-                self.override_draft = Some(draft);
+            Action::Tab | Action::Move(1) => {
+                draft.field = (draft.field + 1) % ConfigDraft::FIELD_COUNT;
+                self.config_draft = Some(draft);
             }
-            Action::Move(-1) => {
-                draft.field = (draft.field + 4) % 5;
-                self.override_draft = Some(draft);
+            Action::BackTab | Action::Move(-1) => {
+                draft.field =
+                    (draft.field + ConfigDraft::FIELD_COUNT - 1) % ConfigDraft::FIELD_COUNT;
+                self.config_draft = Some(draft);
             }
-            Action::MoveHorizontal(d)
-                if draft.field == 0 && !draft.discovered_profiles.is_empty() =>
-            {
-                let len = draft.discovered_profiles.len() as i32;
-                let next = (draft.chip_cursor as i32 + d).rem_euclid(len) as usize;
-                draft.chip_cursor = next;
-                let chosen = &draft.discovered_profiles[next];
-                toggle_csv_token(&mut draft.profiles, chosen);
-                self.override_draft = Some(draft);
+            Action::MoveHorizontal(d) => {
+                self.cycle_config_selector(&mut draft, d);
+                self.config_draft = Some(draft);
             }
-            Action::FilterChar(c) => {
+            Action::Char(' ') if !draft.is_text_field() => {
+                self.cycle_config_selector(&mut draft, 1);
+                self.config_draft = Some(draft);
+            }
+            Action::Char(c) => {
                 match draft.field {
                     0 => draft.profiles.push(c),
-                    1 => {
-                        if c.is_ascii_digit() && draft.port.len() < 5 {
-                            draft.port.push(c);
-                        }
+                    1 => draft.config_file.push(c),
+                    2 if c.is_ascii_digit() && draft.port.len() < 5 => {
+                        draft.port.push(c);
                     }
-                    2 => draft.vm_options.push(c),
-                    3 => draft.extra_args.push(c),
-                    _ => draft.config_file.push(c),
+                    8 => draft.vm_options.push(c),
+                    9 => draft.extra_args.push(c),
+                    _ => {}
                 }
-                self.override_draft = Some(draft);
+                self.config_draft = Some(draft);
             }
-            Action::FilterBackspace => {
+            Action::Backspace => {
                 match draft.field {
                     0 => {
                         draft.profiles.pop();
                     }
                     1 => {
-                        draft.port.pop();
-                    }
-                    2 => {
-                        draft.vm_options.pop();
-                    }
-                    3 => {
-                        draft.extra_args.pop();
-                    }
-                    _ => {
                         draft.config_file.pop();
                     }
+                    2 => {
+                        draft.port.pop();
+                    }
+                    8 => {
+                        draft.vm_options.pop();
+                    }
+                    9 => {
+                        draft.extra_args.pop();
+                    }
+                    3 => draft.jdk_choice = None,
+                    6 => draft.build_mode = BuildMode::Auto,
+                    7 => draft.eco_mode = false,
+                    _ => {}
                 }
-                self.override_draft = Some(draft);
+                self.config_draft = Some(draft);
             }
-            Action::FilterClear => {
+            Action::ClearInput => {
                 let cur_empty = match draft.field {
                     0 => draft.profiles.is_empty(),
-                    1 => draft.port.is_empty(),
-                    2 => draft.vm_options.is_empty(),
-                    3 => draft.extra_args.is_empty(),
-                    _ => draft.config_file.is_empty(),
+                    1 => draft.config_file.is_empty(),
+                    2 => draft.port.is_empty(),
+                    8 => draft.vm_options.is_empty(),
+                    9 => draft.extra_args.is_empty(),
+                    _ => true,
                 };
                 if cur_empty {
                     draft.profiles.clear();
+                    draft.config_file.clear();
                     draft.port.clear();
+                    draft.jdk_choice = None;
+                    draft.build_mode = BuildMode::Auto;
+                    draft.eco_mode = false;
                     draft.vm_options.clear();
                     draft.extra_args.clear();
-                    draft.config_file.clear();
                 } else {
                     match draft.field {
                         0 => draft.profiles.clear(),
-                        1 => draft.port.clear(),
-                        2 => draft.vm_options.clear(),
-                        3 => draft.extra_args.clear(),
-                        _ => draft.config_file.clear(),
+                        1 => draft.config_file.clear(),
+                        2 => draft.port.clear(),
+                        8 => draft.vm_options.clear(),
+                        9 => draft.extra_args.clear(),
+                        _ => {}
                     }
                 }
-                self.override_draft = Some(draft);
+                self.config_draft = Some(draft);
             }
             Action::Enter => {
                 let port = draft.port.trim().parse::<u16>().ok().filter(|&p| p > 0);
@@ -1797,14 +1948,37 @@ impl App {
                     vm_options: draft.vm_options.trim().to_string(),
                     extra_args: draft.extra_args.trim().to_string(),
                 };
-                if let Some(proj) = self.inv.projects.get(draft.project_idx) {
-                    if ov.is_empty() {
-                        self.overrides.remove(&proj.path);
-                        self.message = format!("cleared launch overrides for {}", proj.name);
-                    } else {
-                        self.message = format!("overrides for {}: {}", proj.name, ov.summary());
-                        self.overrides.insert(proj.path.clone(), ov);
+                match draft.jdk_choice {
+                    Some(idx) if idx < self.inv.jdks.len() => {
+                        self.active_jdk = idx;
+                        self.jdk_pinned = true;
                     }
+                    _ => {
+                        self.jdk_pinned = false;
+                    }
+                }
+                if draft.maven_idx < self.inv.mavens.len() {
+                    self.active_maven = draft.maven_idx;
+                }
+                self.cfg.set_build_mode(draft.build_mode);
+                self.eco_mode = draft.eco_mode;
+                self.cfg.eco_mode = draft.eco_mode;
+
+                if let Some(proj) = self.inv.projects.get(draft.project_idx) {
+                    let proj_path = proj.path.clone();
+                    let proj_name = proj.name.clone();
+                    let key = self.config_key(draft.project_idx);
+                    self.active_config.insert(key, draft.config_idx);
+                    if ov.is_empty() {
+                        self.overrides.remove(&proj_path);
+                    } else {
+                        self.overrides.insert(proj_path, ov);
+                    }
+                    self.message = format!(
+                        "saved config for {proj_name} (build={}{})",
+                        draft.build_mode.label(),
+                        if self.eco_mode { ", ECO" } else { "" }
+                    );
                 }
                 self.mode = Mode::Normal;
                 self.rebuild_rows();
@@ -1813,272 +1987,115 @@ impl App {
                 self.mode = Mode::Normal;
             }
             _ => {
-                self.override_draft = Some(draft);
+                self.config_draft = Some(draft);
             }
         }
     }
 
-    fn open_yml_picker(&mut self) {
-        let Some(pi) = self.current_row().and_then(|r| match r.kind {
-            RowKind::App {
-                project: Some(i), ..
-            } => Some(i),
-            _ => None,
-        }) else {
-            self.message = "select a project first to switch yml config".into();
-            return;
-        };
-        let proj = &self.inv.projects[pi];
-        let items = crate::scan::project::discover_spring_configs(&proj.path);
-        self.spring_configs_cache
-            .borrow_mut()
-            .insert(proj.path.clone(), items.clone());
-        let selected = items
-            .iter()
-            .position(|c| self.is_spring_config_active(pi, c))
-            .unwrap_or(0);
-        self.yml_picker = Some(YmlPickerState {
-            project_idx: pi,
-            project_name: proj.name.clone(),
-            items,
-            selected,
-        });
-        self.mode = Mode::YmlPicker;
-    }
-
-    pub fn apply_spring_config(&mut self, pi: usize, chosen: &SpringConfig) {
-        let Some(proj) = self.inv.projects.get(pi) else {
-            return;
-        };
-        let mut ov = self.overrides.get(&proj.path).cloned().unwrap_or_default();
-        match &chosen.kind {
-            SpringConfigKind::Default => {
-                ov.profiles.clear();
-                ov.config_file = None;
-            }
-            SpringConfigKind::Profile(p) => {
-                ov.profiles = p.clone();
-                ov.config_file = None;
-            }
-            SpringConfigKind::ConfigFile { path, profile } => {
-                ov.config_file = Some(path.clone());
-                ov.profiles = profile.clone().unwrap_or_default();
-            }
-        }
-        let proj_name = proj.name.clone();
-        if ov.is_empty() {
-            self.overrides.remove(&proj.path);
-            self.message = format!("yml for {proj_name} -> {} (default)", chosen.label);
-        } else {
-            self.overrides.insert(proj.path.clone(), ov);
-            self.message = format!(
-                "yml for {proj_name} -> {} · Enter launch, R restart",
-                chosen.label
-            );
-        }
-        self.rebuild_rows();
-    }
-
-    fn launch_after_yml_pick(&mut self, pi: usize, force_build: bool, skip_build: bool) {
-        if let Some(Row {
-            kind: RowKind::App { pid: Some(pid), .. },
-            ..
-        }) = self.current_row()
-            && self.runner.find_by_pid(*pid).is_none()
-        {
-            self.message = "yml saved · externally started process - stop it first (s)".into();
-            return;
-        }
-        let path = self.inv.projects[pi].path.clone();
-        if let Some(m) = self.runner.find_by_project(&path)
-            && matches!(m.state, RunState::Starting | RunState::Running)
+    fn open_action_palette(&mut self) {
+        // Proactively scan failed selected row for port conflict so FIX is pinned immediately.
+        if self.port_conflict.is_none()
+            && let Some(row) = self.current_row()
+            && let RowKind::App {
+                project: Some(pi),
+                pid: Some(pid),
+            } = row.kind
+            && let Some(m) = self.runner.find_by_pid(pid)
+            && m.state == RunState::Failed
         {
             let id = m.id.clone();
-            let _ = self.stop_managed(&id);
+            self.detect_port_conflict_for(&id, Some(pi));
         }
-        if let Err(e) = self.launch_project_with_mode(pi, force_build, skip_build) {
-            self.message = format!("launch failed: {e:#}");
+        self.action_filter.clear();
+        self.action_selected = 0;
+        self.mode = Mode::ActionPalette;
+    }
+
+    fn execute_palette_action(&mut self, kind: PaletteActionKind) {
+        match kind {
+            PaletteActionKind::ResolvePortConflict => self.open_port_conflict_resolver(),
+            PaletteActionKind::ForceRebuildLaunch => self.force_build_selected(),
+            PaletteActionKind::FastLaunch => self.fast_launch_selected(),
+            PaletteActionKind::OpenBrowser => self.open_browser_selected(),
+            PaletteActionKind::ToggleEco => {
+                self.eco_mode = !self.eco_mode;
+                self.cfg.eco_mode = self.eco_mode;
+                self.message = format!(
+                    "JVM Eco mode {} (-Xms64m -Xmx256m -XX:TieredStopAtLevel=1)",
+                    if self.eco_mode { "ON" } else { "OFF" }
+                );
+            }
+            PaletteActionKind::CycleBuildMode => {
+                let next = self.cfg.effective_build_mode().next();
+                self.cfg.set_build_mode(next);
+                self.message = format!("build mode -> {}", next.description());
+            }
+            PaletteActionKind::ToggleLayout => {
+                self.layout = self.layout.toggle();
+                self.zoom = false;
+                self.message = format!("layout -> {}", self.layout.label());
+            }
+            PaletteActionKind::SaveLog => self.save_log_to_file(),
+            PaletteActionKind::InsertBlankLine => self.insert_log_blank_line(),
+            PaletteActionKind::ClearLog => self.clear_log(),
+            PaletteActionKind::Rescan => self.request_rescan(),
+            PaletteActionKind::ClearMarks => {
+                self.marked_projects.clear();
+                self.message = "cleared all marked services".into();
+            }
+            PaletteActionKind::StopAllAndQuit => {
+                if !self.runner.managed.is_empty() {
+                    self.quit_stop = true;
+                    self.mode = Mode::ConfirmQuit;
+                } else {
+                    self.should_quit = true;
+                }
+            }
         }
     }
 
-    fn handle_yml_picker(&mut self, action: Action) {
-        let Some(mut picker) = self.yml_picker.take() else {
-            self.mode = Mode::Normal;
-            return;
-        };
-        let n = picker.items.len();
+    fn handle_action_palette(&mut self, action: Action) {
+        let items = self.palette_actions();
+        let n = items.len();
         match action {
+            Action::Char(c) => {
+                self.action_filter.push(c);
+                self.action_selected = 0;
+            }
+            Action::Backspace => {
+                self.action_filter.pop();
+                self.action_selected = 0;
+            }
+            Action::ClearInput => {
+                self.action_filter.clear();
+                self.action_selected = 0;
+            }
             Action::Move(d) => {
-                picker.selected = clamp_move(picker.selected, d, n);
-                self.yml_picker = Some(picker);
+                self.action_selected = clamp_move(self.action_selected, d, n);
             }
-            Action::PageDown => {
-                picker.selected = clamp_move(picker.selected, 8, n);
-                self.yml_picker = Some(picker);
+            Action::Tab if n > 0 => {
+                self.action_selected = (self.action_selected + 1) % n;
             }
-            Action::PageUp => {
-                picker.selected = clamp_move(picker.selected, -8, n);
-                self.yml_picker = Some(picker);
-            }
-            Action::Home => {
-                picker.selected = 0;
-                self.yml_picker = Some(picker);
-            }
-            Action::End => {
-                picker.selected = n.saturating_sub(1);
-                self.yml_picker = Some(picker);
+            Action::BackTab if n > 0 => {
+                self.action_selected = (self.action_selected + n - 1) % n;
             }
             Action::Enter => {
-                if let Some(chosen) = picker.items.get(picker.selected) {
-                    self.apply_spring_config(picker.project_idx, chosen);
+                self.mode = Mode::Normal;
+                if let Some(chosen) = items.get(self.action_selected) {
+                    self.execute_palette_action(chosen.kind);
                 }
-                self.mode = Mode::Normal;
-            }
-            Action::Restart | Action::FastLaunch | Action::ForceBuildLaunch => {
-                let pi = picker.project_idx;
-                if let Some(chosen) = picker.items.get(picker.selected) {
-                    self.apply_spring_config(pi, chosen);
-                }
-                self.mode = Mode::Normal;
-                let (force_build, skip_build) = match action {
-                    Action::ForceBuildLaunch => (true, false),
-                    Action::FastLaunch => (false, true),
-                    _ => (false, !self.cfg.build_on_launch),
-                };
-                self.launch_after_yml_pick(pi, force_build, skip_build);
-            }
-            Action::OverrideModal => {
-                self.mode = Mode::Normal;
-                self.open_override_modal();
             }
             Action::Esc => {
                 self.mode = Mode::Normal;
             }
-            _ => {
-                self.yml_picker = Some(picker);
-            }
-        }
-    }
-
-    fn handle_goto(&mut self, action: Action) {
-        match action {
-            Action::FilterChar(c) => {
-                self.goto_filter.push(c);
-                self.picker_selected = 0;
-            }
-            Action::FilterBackspace => {
-                self.goto_filter.pop();
-            }
-            Action::Move(d) => {
-                let n = self.goto_items().len();
-                self.picker_selected = clamp_move(self.picker_selected, d, n);
-            }
-            Action::Enter => {
-                let items = self.goto_items();
-                if let Some((_, row_idx)) = items.get(self.picker_selected) {
-                    let target = *row_idx;
-                    self.select_row(target);
-                    self.enter_pane(Focus::List);
-                }
-                self.mode = Mode::Normal;
-            }
-            Action::Esc => self.mode = Mode::Normal,
             _ => {}
         }
-    }
-
-    pub fn goto_items(&self) -> Vec<(String, usize)> {
-        let needle = self.goto_filter.trim().to_lowercase();
-        let mut counts: HashMap<(&str, &str), usize> = HashMap::new();
-        for r in &self.rows {
-            *counts
-                .entry((r.group.as_str(), r.label.as_str()))
-                .or_insert(0) += 1;
-        }
-        self.rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| needle.is_empty() || r.search_text().to_lowercase().contains(&needle))
-            .map(|(i, r)| {
-                let dup = counts
-                    .get(&(r.group.as_str(), r.label.as_str()))
-                    .copied()
-                    .unwrap_or(0)
-                    > 1;
-                let title = if dup {
-                    if let RowKind::App {
-                        project: Some(pi), ..
-                    } = r.kind
-                    {
-                        format!(
-                            "[{}] {} ({})",
-                            r.group,
-                            r.label,
-                            self.inv.projects[pi].path.display()
-                        )
-                    } else {
-                        format!("[{}] {} ({})", r.group, r.label, r.detail)
-                    }
-                } else {
-                    format!("[{}] {}", r.group, r.label)
-                };
-                (title, i)
-            })
-            .collect()
     }
 
     fn handle_help(&mut self, action: Action) {
         match action {
-            Action::Move(d) => self.help_scroll = clamp_move(self.help_scroll, d, 58),
-            Action::PageDown => self.help_scroll = clamp_move(self.help_scroll, 10, 58),
-            Action::PageUp => self.help_scroll = clamp_move(self.help_scroll, -10, 58),
-            Action::Home => self.help_scroll = 0,
             Action::Enter | Action::Esc | Action::Help => self.mode = Mode::Normal,
             Action::Quit(_) => self.should_quit = true,
-            Action::FilterMode => self.mode = Mode::Normal,
-            _ => {}
-        }
-    }
-
-    fn handle_picker(&mut self, action: Action) {
-        let n = match self.mode {
-            Mode::JdkPicker => self.inv.jdks.len(),
-            Mode::MavenPicker => self.inv.mavens.len(),
-            Mode::ConfigPicker => self.current_config_count(),
-            _ => 0,
-        };
-        match action {
-            Action::Move(d) => self.picker_selected = clamp_move(self.picker_selected, d, n),
-            Action::Enter => {
-                match self.mode {
-                    Mode::JdkPicker => {
-                        self.active_jdk = self.picker_selected;
-                        self.jdk_pinned = true;
-                        self.message = format!("JDK -> {}", self.jdk_label());
-                    }
-                    Mode::MavenPicker => {
-                        self.active_maven = self.picker_selected;
-                        self.message = format!("Maven -> {}", self.maven_label());
-                    }
-                    Mode::ConfigPicker => {
-                        if let Some(pi) = self.current_row().and_then(|r| match r.kind {
-                            RowKind::App {
-                                project: Some(i), ..
-                            } => Some(i),
-                            _ => None,
-                        }) {
-                            self.active_config
-                                .insert(self.config_key(pi), self.picker_selected);
-                            self.message =
-                                format!("launch config -> {}", self.current_config_label());
-                            self.rebuild_rows();
-                        }
-                    }
-                    _ => {}
-                }
-                self.mode = Mode::Normal;
-            }
-            Action::Esc => self.mode = Mode::Normal,
             _ => {}
         }
     }
@@ -2205,13 +2222,12 @@ impl App {
                 self.execute_log_menu_item(item);
             }
             Action::Esc => self.close_log_menu(),
-            // Shortcut keys work directly while the right-click menu is open.
-            Action::ClearLog | Action::ConfigPicker => {
+            Action::ConfigOrClear | Action::ClearLog => {
                 self.execute_log_menu_item(LogMenuItem::ClearAll);
             }
             Action::CopyLine => self.execute_log_menu_item(LogMenuItem::CopyLine),
             Action::CopyAll => self.execute_log_menu_item(LogMenuItem::CopyAll),
-            Action::End | Action::Goto => self.execute_log_menu_item(LogMenuItem::FollowTail),
+            Action::End => self.execute_log_menu_item(LogMenuItem::FollowTail),
             Action::CycleLogLevel => self.execute_log_menu_item(LogMenuItem::CycleLevel),
             Action::SaveLog => self.execute_log_menu_item(LogMenuItem::SaveToFile),
             Action::Mouse(m) => {
@@ -2254,166 +2270,6 @@ impl App {
         }
     }
 
-    // ---------------------------------------------------------------- vim layers
-
-    pub fn is_log_content(&self) -> bool {
-        self.layer == Layer::Content && self.focus == Focus::Log
-    }
-
-    fn navigate(&mut self, c: char) {
-        match self.layer {
-            Layer::Panes => self.navigate_panes(c),
-            Layer::Content => self.navigate_content(c),
-        }
-    }
-
-    /// In PANES nothing is active yet: h/j/k/l targets a window by geometry.
-    /// Sidebar is on the left, ITEMS on the top-right, LOG at the bottom-right.
-    fn navigate_panes(&mut self, c: char) {
-        let target = match c {
-            'h' => Focus::Sidebar,
-            'j' => Focus::Log,
-            // `l` leaves the sidebar for the items; `k` climbs back up from LOG.
-            'l' | 'k' => Focus::List,
-            _ => self.hover.unwrap_or(Focus::List),
-        };
-        let target = match target {
-            Focus::Sidebar if !self.show_sidebar => Focus::List,
-            Focus::Log if !self.show_log => Focus::List,
-            other => other,
-        };
-        self.hover = Some(target);
-        self.focus = target;
-        self.message = format!("{} selected · Enter enter · ? help", target.label());
-    }
-
-    fn navigate_content(&mut self, c: char) {
-        match self.focus {
-            Focus::List => match c {
-                'j' => self.move_selection(1),
-                'k' => self.move_selection(-1),
-                'h' => self.shift_view(-1),
-                'l' => self.shift_view(1),
-                _ => {}
-            },
-            Focus::Sidebar => match c {
-                'j' | 'l' => self.shift_view(1),
-                'k' | 'h' => self.shift_view(-1),
-                _ => {}
-            },
-            Focus::Log => match c {
-                'j' => self.log_step(1),
-                'k' => self.log_step(-1),
-                'h' => self.log_page(-1),
-                'l' => self.log_page(1),
-                _ => {}
-            },
-        }
-    }
-
-    fn navigate_move(&mut self, d: i32) {
-        match self.layer {
-            Layer::Panes => self.navigate_panes(if d > 0 { 'j' } else { 'k' }),
-            Layer::Content => self.move_selection(d),
-        }
-    }
-
-    /// Hiding the window that owns the cursor must not leave CONTENT pointing
-    /// at an invisible pane: drop back to PANES with nothing selected.
-    fn reset_hidden_focus(&mut self, fallback: Focus) {
-        self.focus = fallback;
-        self.layer = Layer::Panes;
-        self.hover = None;
-        self.visual_anchor = None;
-        self.zoom = None;
-    }
-
-    /// `z` inside a window, or `prefix z` from anywhere: show that pane on its
-    /// own, hiding every other one. Pressing it again restores the split.
-    fn toggle_zoom(&mut self) {
-        if self.zoom.take().is_some() {
-            self.message = "split layout restored · z shows one window".into();
-            return;
-        }
-        // In PANES the highlight decides; in CONTENT the window you are in.
-        let target = if self.layer == Layer::Panes {
-            self.hover.unwrap_or(self.focus)
-        } else {
-            self.focus
-        };
-        self.zoom = Some(target);
-        self.message = format!("{} full screen · z or Esc twice restores", target.label());
-    }
-
-    fn toggle_log_pane(&mut self) {
-        self.show_log = !self.show_log;
-        if !self.show_log {
-            if self.focus == Focus::Log {
-                self.reset_hidden_focus(Focus::List);
-            } else {
-                self.zoom = None;
-            }
-        }
-    }
-
-    fn enter_pane(&mut self, f: Focus) {
-        match f {
-            Focus::Sidebar => self.show_sidebar = true,
-            Focus::Log => self.show_log = true,
-            Focus::List => {}
-        }
-        self.focus = f;
-        self.hover = Some(f);
-        self.layer = Layer::Content;
-        self.visual_anchor = None;
-        // A zoomed layout always shows the pane you are in: without this,
-        // escaping to PANES and entering another window keeps the old one on
-        // screen and the Enter looks like it did nothing.
-        if self.zoom.is_some() {
-            self.zoom = Some(f);
-        }
-        if f == Focus::Log {
-            // Never re-enable follow just by entering the pane: a frozen view
-            // (after j/k or while yanking) must stay exactly where it is.
-            if self.log_follow {
-                self.log_cursor = self.log_len().saturating_sub(1);
-            }
-            self.sync_log_view();
-            self.message = format!(
-                "LOG · {} · j/k line · Enter blank · C/R-click clear · v/y/Y copy · G tail",
-                if self.log_follow { "FOLLOW" } else { "SCROLL" }
-            );
-        } else {
-            self.message = format!(
-                "{} · j/k move · h/l workspace · Enter act · Esc panes",
-                f.label()
-            );
-        }
-    }
-
-    fn escape(&mut self) {
-        if self.visual_anchor.is_some() {
-            self.visual_anchor = None;
-            self.message = "visual selection cancelled".into();
-            return;
-        }
-        if self.layer == Layer::Content {
-            self.layer = Layer::Panes;
-            self.hover = Some(self.focus);
-            self.message =
-                "PANES · h/j/k/l pick a window · Enter enter · Esc clears filters".into();
-            return;
-        }
-        self.filter.clear();
-        self.status_filter = None;
-        self.log_search.clear();
-        self.log_level_filter = LogLevelFilter::All;
-        self.marked_projects.clear();
-        self.message.clear();
-        self.zoom = None;
-        self.rebuild_rows();
-    }
-
     // ---------------------------------------------------------------- log cursor
 
     fn log_len(&self) -> usize {
@@ -2431,14 +2287,12 @@ impl App {
     fn log_step(&mut self, d: i32) {
         let total = self.log_len();
         if total == 0 {
-            self.message = "no log lines yet - start an app first".into();
+            self.message = "no log lines yet · press Enter on a service to start it".into();
             return;
         }
         let cur = self.log_cursor.min(total - 1) as i64;
         let next = (cur + d as i64).clamp(0, total as i64 - 1) as usize;
         self.log_cursor = next;
-        // Scrolling up freezes the viewport; scrolling back down to the final
-        // line re-arms FOLLOW (unless extending a visual selection).
         self.log_follow = d > 0 && self.visual_anchor.is_none() && next + 1 == total;
         self.sync_log_view();
     }
@@ -2523,7 +2377,7 @@ impl App {
 
     fn step_log_search(&mut self, dir: i32) {
         if self.log_search.trim().is_empty() {
-            self.message = "no active log search - press / inside LOG".into();
+            self.message = "no active log search · press / inside LIVE LOG".into();
             return;
         }
         let hits = self.log_search_matches();
@@ -2650,7 +2504,6 @@ impl App {
         }
     }
 
-    /// Keep the yank cursor inside the visible window (unless following the tail).
     fn sync_log_view(&mut self) {
         let total = self.log_len();
         let height = self.log_view_height.max(1);
@@ -2679,7 +2532,7 @@ impl App {
         } else {
             self.log_follow = false;
             self.visual_anchor = Some(self.log_cursor);
-            self.message = "VISUAL · j/k extend · y yank · Esc cancel".into();
+            self.message = "VISUAL · j/k extend · y copy · Esc cancel".into();
         }
     }
 
@@ -2688,8 +2541,6 @@ impl App {
             .map(|a| (a.min(self.log_cursor), a.max(self.log_cursor)))
     }
 
-    /// Pure range calculation: `Y` yanks everything, `v` yanks anchor..cursor,
-    /// plain `y` yanks the cursor line. Kept separate so it is unit-testable.
     pub fn yank_text(&self, lines: &[String], all: bool) -> String {
         if lines.is_empty() {
             return String::new();
@@ -2707,11 +2558,9 @@ impl App {
 
     fn copy_log(&mut self, all: bool) {
         let Some(id) = self.current_log_id() else {
-            self.message = "no log stream to yank - launch an app first".into();
+            self.message = "no log stream to copy · launch a service first".into();
             return;
         };
-        // The buffer holds the raw stream; the clipboard gets what a terminal
-        // would have shown, without colour codes.
         let lines: Vec<String> = self
             .logs_for(&id)
             .iter()
@@ -2726,68 +2575,23 @@ impl App {
         self.clipboard = Some(text.clone());
         self.visual_anchor = None;
         self.message = match crate::clipboard::set_text(&text) {
-            Ok(()) => format!("yanked {count} line(s) to the system clipboard"),
+            Ok(()) => format!("copied {count} line(s) to clipboard"),
             Err(e) => match crate::clipboard::fallback_file(&text) {
-                Ok(path) => format!("clipboard unavailable ({e}) - saved to {}", path.display()),
+                Ok(path) => format!("clipboard unavailable ({e}) · saved to {}", path.display()),
                 Err(_) => format!("clipboard unavailable: {e}"),
             },
         };
     }
 
-    fn current_config_count(&self) -> usize {
-        self.current_row()
-            .and_then(|r| match r.kind {
-                RowKind::App {
-                    project: Some(pi), ..
-                } => Some(pi),
-                _ => None,
-            })
-            .map(|pi| self.inv.projects[pi].launch_configs.len())
-            .unwrap_or(0)
-    }
-
-    /// Legacy prefix focus shortcut: in the Vim model this enters the window.
-    fn set_focus(&mut self, n: u8) {
-        let f = match n {
-            0 => Focus::Sidebar,
-            2 => Focus::Log,
-            _ => Focus::List,
-        };
-        self.enter_pane(f);
-    }
+    // ---------------------------------------------------------------- selection & lifecycle
 
     fn select_row(&mut self, idx: usize) {
         self.selected = idx.min(self.rows.len().saturating_sub(1));
         self.sync_log_target();
     }
 
-    fn move_selection(&mut self, d: i32) {
-        match self.focus {
-            Focus::Sidebar => {
-                let n = View::ALL.len();
-                self.sidebar_selected = clamp_move(self.sidebar_selected, d, n);
-                if let Some(v) = View::ALL.get(self.sidebar_selected) {
-                    self.set_view(*v);
-                }
-            }
-            Focus::List => {
-                let next = clamp_move(self.selected, d, self.rows.len());
-                self.select_row(next);
-            }
-            Focus::Log => self.log_step(d),
-        }
-    }
-
-    fn shift_view(&mut self, d: i32) {
-        let cur = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0) as i32;
-        let n = View::ALL.len() as i32;
-        let next = (cur + d).rem_euclid(n) as usize;
-        self.set_view(View::ALL[next]);
-    }
-
     fn set_view(&mut self, v: View) {
         self.view = v;
-        self.sidebar_selected = View::ALL.iter().position(|x| *x == v).unwrap_or(0);
         self.selected = 0;
         self.rebuild_rows();
         self.sync_log_target();
@@ -2797,42 +2601,37 @@ impl App {
         let Some(row) = self.current_row().cloned() else {
             return;
         };
-        match row.kind {
-            RowKind::Jdk(i) => {
-                self.active_jdk = i;
-                self.jdk_pinned = true;
-                self.message = format!("JDK -> {}", self.jdk_label());
-            }
-            RowKind::Maven(i) => {
-                self.active_maven = i;
-                self.message = format!("Maven -> {}", self.maven_label());
-            }
-            RowKind::App { project, pid } => {
-                if !self.marked_projects.is_empty() && row.group == "PROJECTS" {
-                    self.launch_marked_projects(false);
-                    return;
+        let RowKind::App { project, pid } = row.kind;
+        if !self.marked_projects.is_empty() {
+            self.launch_marked_projects(false);
+            return;
+        }
+        if matches!(row.state, RunState::Running | RunState::Starting)
+            || (pid.is_some() && row.state != RunState::Failed && row.state != RunState::Exited)
+        {
+            self.selected_log_id = self.current_log_id();
+            self.focus = Focus::Log;
+            self.log_follow = true;
+            self.sync_log_view();
+            self.message = format!("focused {} log · Esc returns to Services", row.label);
+            return;
+        }
+        match project {
+            Some(pi) => {
+                // If previous failed/exited managed entry exists, clean it up before relaunching.
+                if let Some(p) = pid
+                    && let Some(m) = self.runner.find_by_pid(p)
+                {
+                    let id = m.id.clone();
+                    let _ = self.stop_managed(&id);
                 }
-                if pid.is_some() || matches!(row.state, RunState::Running | RunState::Starting) {
-                    self.selected_log_id = self.current_log_id();
-                    self.enter_pane(Focus::Log);
-                    self.log_follow = true;
-                    self.sync_log_view();
-                    self.message = "attached to live log · j/k scroll · y yank".into();
-                    return;
-                }
-                match project {
-                    Some(pi) => {
-                        let _ = self.launch_project(pi);
-                    }
-                    None => self.message = "no project associated with this process".into(),
-                }
+                let _ = self.launch_project(pi);
             }
+            None => self.message = "no project associated with this external process".into(),
         }
     }
 
     pub(crate) fn resolve_jdk(&self, project: &Project, cfg: &LaunchConfig) -> Jdk {
-        // Priority: explicit user/config JDK selection > IDEA run config JRE >
-        // IDEA project SDK (.idea/misc.xml) > pom <java.version> match > active_jdk fallback.
         if self.jdk_pinned {
             return self.inv.jdks[self.active_jdk].clone();
         }
@@ -2859,12 +2658,8 @@ impl App {
     }
 
     pub fn launch_project(&mut self, pi: usize) -> Result<String> {
-        self.launch_project_ext(pi, false)
-    }
-
-    pub fn launch_project_ext(&mut self, pi: usize, force_build: bool) -> Result<String> {
-        let skip_build = !force_build && !self.cfg.build_on_launch;
-        self.launch_project_with_mode(pi, force_build, skip_build)
+        let mode = self.cfg.effective_build_mode();
+        self.launch_project_with_mode(pi, mode == BuildMode::Always, mode == BuildMode::Skip)
     }
 
     pub fn launch_project_with_mode(
@@ -2874,7 +2669,7 @@ impl App {
         skip_build: bool,
     ) -> Result<String> {
         if self.inv.jdks.is_empty() {
-            anyhow::bail!("no JDK discovered - press r to rescan or set preferred_jdk in config");
+            anyhow::bail!("no JDK discovered · open Actions (x) to rescan or set preferred_jdk");
         }
         let project = self.inv.projects[pi].clone();
         let Some(cfg) = self.config_of(pi).cloned() else {
@@ -2910,13 +2705,18 @@ impl App {
                 self.selected_log_pid = self.runner.managed.get(&id).map(|m| m.pid);
                 self.shown_log_id = Some(id.clone());
                 self.shown_log_pid = self.selected_log_pid;
-                self.enter_pane(Focus::Log);
                 self.log_follow = true;
                 self.rebuild_rows();
+                // Keep selection on the launched row so the user can immediately act or Tab to Log.
+                if let Some(pos) = self.rows.iter().position(|r| {
+                    matches!(r.kind, RowKind::App { pid: Some(p), .. } if Some(p) == self.selected_log_pid)
+                }) {
+                    self.selected = pos;
+                }
                 self.sync_log_view();
                 let eco_tag = if self.eco_mode { " [ECO]" } else { "" };
                 let build_tag = if skip_build && !force_build && !is_building {
-                    " [NO-BUILD]"
+                    " [FAST]"
                 } else {
                     ""
                 };
@@ -2925,19 +2725,14 @@ impl App {
                     .filter(|o| o.config_file.is_some() || !o.profiles.trim().is_empty())
                     .map(|o| format!(" [{}]", o.summary()))
                     .unwrap_or_default();
-                self.message = if is_building && skip_build && !force_build {
+                self.message = if is_building {
                     format!(
-                        "classes missing, building deps for {}{}{} with {} ({}) · live log below",
-                        project.name, yml_tag, eco_tag, jdk.name, jdk.version
-                    )
-                } else if is_building {
-                    format!(
-                        "building deps for {}{}{} with {} ({}) · live log below",
+                        "building {}{}{} with {} ({}) · live log below",
                         project.name, yml_tag, eco_tag, jdk.name, jdk.version
                     )
                 } else {
                     format!(
-                        "launched {}{}{}{} with {} ({}) · log is live",
+                        "launched {}{}{}{} with {} ({}) · Tab focuses log",
                         project.name, yml_tag, eco_tag, build_tag, jdk.name, jdk.version
                     )
                 };
@@ -3013,12 +2808,9 @@ impl App {
         let Some(row) = self.current_row().cloned() else {
             return;
         };
-        let RowKind::App { pid, .. } = row.kind else {
-            self.message = "select an application first".into();
-            return;
-        };
+        let RowKind::App { pid, .. } = row.kind;
         let Some(pid) = pid else {
-            self.message = "not running".into();
+            self.message = "service is not running".into();
             return;
         };
         if let Some(m) = self.runner.find_by_pid(pid) {
@@ -3037,7 +2829,8 @@ impl App {
     }
 
     fn restart_selected(&mut self) {
-        self.restart_or_build_selected(false, !self.cfg.build_on_launch);
+        let mode = self.cfg.effective_build_mode();
+        self.restart_or_build_selected(mode == BuildMode::Always, mode == BuildMode::Skip);
     }
 
     fn force_build_selected(&mut self) {
@@ -3059,7 +2852,6 @@ impl App {
         let RowKind::App {
             project: Some(pi),
             pid,
-            ..
         } = row.kind
         else {
             self.message = "no project selected".into();
@@ -3070,7 +2862,7 @@ impl App {
                 let id = m.id.clone();
                 let _ = self.stop_managed(&id);
             } else {
-                self.message = "externally started process - stop it first (s)".into();
+                self.message = "externally started process · stop it first (s)".into();
                 return;
             }
         }
@@ -3087,7 +2879,7 @@ impl App {
             project: Some(pi), ..
         } = row.kind
         else {
-            self.message = "mark works on project/app rows".into();
+            self.message = "mark works on project services".into();
             return;
         };
         let path = self.inv.projects[pi].path.clone();
@@ -3095,20 +2887,21 @@ impl App {
             self.marked_projects.insert(path);
         }
         let count = self.marked_projects.len();
-        if self.selected + 1 < self.rows.len() && self.rows[self.selected + 1].group == row.group {
+        if self.selected + 1 < self.rows.len() {
             self.select_row(self.selected + 1);
         }
         self.message = if count == 0 {
-            "no projects marked".into()
+            "no services marked".into()
         } else {
-            format!("{count} project(s) marked · Enter launch · R restart · s stop · u clear")
+            format!("{count} service(s) marked · Enter launch · r restart · s stop · Esc clear")
         };
     }
 
     fn launch_marked_projects(&mut self, force_build: bool) {
+        let mode = self.cfg.effective_build_mode();
         self.launch_marked_projects_with_mode(
-            force_build,
-            !force_build && !self.cfg.build_on_launch,
+            force_build || mode == BuildMode::Always,
+            !force_build && mode == BuildMode::Skip,
         );
     }
 
@@ -3141,54 +2934,17 @@ impl App {
             }
         }
         self.message = format!(
-            "batch launched {started} of {} marked project(s)",
+            "batch launched {started} of {} marked service(s)",
             self.marked_projects.len()
         );
     }
 
-    fn open_override_modal(&mut self) {
-        let Some(pi) = self.current_row().and_then(|r| match r.kind {
-            RowKind::App {
-                project: Some(i), ..
-            } => Some(i),
-            _ => None,
-        }) else {
-            self.message = "select a project first to override launch parameters".into();
-            return;
-        };
-        let proj = &self.inv.projects[pi];
-        let existing = self.overrides.get(&proj.path).cloned().unwrap_or_default();
-        let discovered_profiles = crate::scan::project::discover_spring_profiles(&proj.path);
-        let config_file = existing
-            .config_file
-            .as_ref()
-            .map(|p| {
-                p.strip_prefix(&proj.path)
-                    .unwrap_or(p)
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
-            .unwrap_or_default();
-        self.override_draft = Some(OverrideDraft {
-            project_idx: pi,
-            project_name: proj.name.clone(),
-            field: 0,
-            profiles: existing.profiles,
-            port: existing.port.map(|p| p.to_string()).unwrap_or_default(),
-            vm_options: existing.vm_options,
-            extra_args: existing.extra_args,
-            config_file,
-            discovered_profiles,
-            chip_cursor: 0,
-        });
-        self.mode = Mode::Override;
-    }
-
     fn selected_service_port(&self) -> Option<u16> {
         let row = self.current_row()?;
-        let RowKind::App { project, pid } = row.kind else {
-            return None;
-        };
+        if let Some(&port) = row.ports.first() {
+            return Some(port);
+        }
+        let RowKind::App { project, pid } = row.kind;
         if let Some(p) = pid {
             if let Some(m) = self.runner.find_by_pid(p)
                 && let Some(port) = self
@@ -3218,7 +2974,7 @@ impl App {
 
     fn open_browser_selected(&mut self) {
         let Some(port) = self.selected_service_port() else {
-            self.message = "no listening port detected for the selected row".into();
+            self.message = "no listening port detected for the selected service".into();
             return;
         };
         let url = format!("http://localhost:{port}");
@@ -3243,7 +2999,7 @@ impl App {
         if self.port_conflict.is_some() {
             self.mode = Mode::ConfirmKillPort;
         } else {
-            self.message = "no active port conflict detected on failed launches".into();
+            self.message = "no active port conflict detected".into();
         }
     }
 
@@ -3268,7 +3024,7 @@ impl App {
         if let Some((blocker_pid, blocker_name)) = owner {
             let project_name = self.inv.projects[project_idx].name.clone();
             self.message = format!(
-                "port :{port} occupied by {blocker_name} (pid {blocker_pid}) · press K to kill & retry"
+                "port :{port} occupied by {blocker_name} (pid {blocker_pid}) · press x -> Kill & Retry"
             );
             self.port_conflict = Some(PortConflict {
                 project_idx,
@@ -3277,6 +3033,7 @@ impl App {
                 blocker_pid,
                 blocker_name,
             });
+            self.rebuild_rows();
         } else {
             self.message = format!("launch failed: port :{port} is already in use");
         }
@@ -3310,7 +3067,6 @@ impl App {
             Ok(Ok(inv)) => {
                 self.rescan_rx = None;
                 self.log_file_cache.borrow_mut().clear();
-                self.spring_configs_cache.borrow_mut().clear();
                 self.inv = inv;
                 self.active_jdk = self.active_jdk.min(self.inv.jdks.len().saturating_sub(1));
                 self.active_maven = self
@@ -3333,7 +3089,6 @@ impl App {
 
     pub fn refresh_all(&mut self) {
         self.log_file_cache.borrow_mut().clear();
-        self.spring_configs_cache.borrow_mut().clear();
         match scan::collect(&self.cfg) {
             Ok(inv) => {
                 self.inv = inv;
@@ -3433,7 +3188,6 @@ impl App {
         };
         let row_pid = self.current_row().and_then(|r| match r.kind {
             RowKind::App { pid, .. } => pid,
-            _ => None,
         });
         let now = Instant::now();
         let max_lines = self.cfg.log_capacity.max(2000);
@@ -3556,12 +3310,14 @@ impl App {
                 self.shown_log_pid = Some(new_pid);
             }
             for row in &mut self.rows {
-                if let RowKind::App {
+                let RowKind::App {
                     pid: Some(ref mut p),
                     ..
                 } = row.kind
-                    && *p == old_pid
-                {
+                else {
+                    continue;
+                };
+                if *p == old_pid {
                     *p = new_pid;
                 }
             }
@@ -3575,9 +3331,6 @@ impl App {
         self.poll_rescan();
         self.poll_file_logs();
         self.sync_log_target();
-        // While following the tail, every new line scrolls into view. An app
-        // that is logging hard must not leave the cursor stranded mid-buffer.
-        // Frozen views (j/k, v, y) keep their position: copying is not a scroll.
         if self.log_follow {
             self.sync_log_view();
         }
@@ -3587,8 +3340,6 @@ impl App {
         }
     }
 
-    /// Follow the cursor: when the selected row points at another stream or pid,
-    /// drop the old scroll position, visual selection and jump back to live tail.
     fn sync_log_target(&mut self) {
         let id = self.current_log_id();
         let pid = if id.is_some() {
@@ -3617,53 +3368,35 @@ impl App {
                 } else {
                     1
                 };
-                // Mouse always acts on the pane under the pointer and enters it.
                 if in_rect(self.hitboxes.log, x, y) {
-                    if !self.is_log_content() {
-                        self.enter_pane(Focus::Log);
-                    }
+                    self.focus = Focus::Log;
                     self.log_step(d);
                 } else if in_rect(self.hitboxes.list, x, y) {
-                    if self.layer == Layer::Panes
-                        || (self.layer == Layer::Content && self.focus != Focus::List)
-                    {
-                        self.enter_pane(Focus::List);
-                    }
-                    self.move_selection(d);
-                } else if in_rect(self.hitboxes.sidebar, x, y) {
-                    if self.layer == Layer::Panes
-                        || (self.layer == Layer::Content && self.focus != Focus::Sidebar)
-                    {
-                        self.enter_pane(Focus::Sidebar);
-                    }
-                    self.move_selection(d);
+                    self.focus = Focus::Services;
+                    let next = clamp_move(self.selected, d, self.rows.len());
+                    self.select_row(next);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if in_rect(self.hitboxes.sidebar, x, y) {
-                    if y > self.hitboxes.sidebar.y
-                        && y + 1 < self.hitboxes.sidebar.y + self.hitboxes.sidebar.height
-                    {
-                        let idx = (y - self.hitboxes.sidebar.y - 1) as usize;
-                        if let Some(v) = View::ALL.get(idx) {
-                            self.set_view(*v);
-                        }
-                    }
-                    self.enter_pane(Focus::Sidebar);
+                if in_rect(self.hitboxes.tab_services, x, y) {
+                    self.set_view(View::Services);
+                    self.focus = Focus::Services;
+                } else if in_rect(self.hitboxes.tab_running, x, y) {
+                    self.set_view(View::Running);
+                    self.focus = Focus::Services;
                 } else if in_rect(self.hitboxes.list, x, y) {
-                    if y > self.hitboxes.list.y
-                        && y + 1 < self.hitboxes.list.height + self.hitboxes.list.y
+                    self.focus = Focus::Services;
+                    // +1 for border, +1 for column header row
+                    let first_row_y = self.hitboxes.list.y.saturating_add(2);
+                    if y >= first_row_y && y + 1 < self.hitboxes.list.y + self.hitboxes.list.height
                     {
-                        let idx = self.list_scroll_offset + (y - self.hitboxes.list.y - 1) as usize;
-                        if let Some(entry) = self.lines().get(idx)
-                            && let Some(r) = entry.row
-                        {
-                            self.select_row(r);
+                        let idx = self.list_scroll_offset + (y - first_row_y) as usize;
+                        if idx < self.rows.len() {
+                            self.select_row(idx);
                         }
                     }
-                    self.enter_pane(Focus::List);
                 } else if in_rect(self.hitboxes.log, x, y) {
-                    self.enter_pane(Focus::Log);
+                    self.focus = Focus::Log;
                     let rect = self.hitboxes.log;
                     if y > rect.y && y + 1 < rect.y + rect.height && !self.log_line_rows.is_empty()
                     {
@@ -3683,42 +3416,33 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Right) if in_rect(self.hitboxes.log, x, y) => {
-                self.enter_pane(Focus::Log);
+                self.focus = Focus::Log;
                 self.log_menu = Some(LogContextMenu { x, y, selected: 0 });
                 self.mode = Mode::LogMenu;
             }
             _ => {}
         }
     }
+
     fn row_key(&self, r: &Row) -> String {
         match r.kind {
             RowKind::App {
                 project: Some(pi),
                 pid,
             } => {
-                if r.group == "PROJECTS" {
-                    format!("PROJECTS::{}", self.inv.projects[pi].path.display())
+                let p = &self.inv.projects[pi].path;
+                if let Some(pid) = pid {
+                    format!("APP::{}::{}", p.display(), pid)
                 } else {
-                    format!(
-                        "{}::{}::{:?}",
-                        r.group,
-                        self.inv.projects[pi].path.display(),
-                        pid
-                    )
+                    format!("APP::{}", p.display())
                 }
             }
-            RowKind::App { project: None, pid } => {
-                format!("{}::{}::{:?}", r.group, r.label, pid)
-            }
-            RowKind::Jdk(i) => format!("JDK::{}", self.inv.jdks[i].home.display()),
-            RowKind::Maven(i) => format!("MAVEN::{}", self.inv.mavens[i].home.display()),
+            RowKind::App { project: None, pid } => format!("EXT::{}::{:?}", r.label, pid),
         }
     }
 }
 
 /// Match a configured/IDEA JDK name against discovered JDKs.
-/// Exact match (full name or SDK base name before ` (`) wins over substring match
-/// so e.g. `"1.8"` never matches `"liberica-1.8 (1.8.0_513)"` by mistake.
 fn find_jdk_by_name<'a>(jdks: &'a [Jdk], wanted: &str) -> Option<(usize, &'a Jdk)> {
     let w = wanted.trim();
     if w.is_empty() {
@@ -3743,7 +3467,6 @@ fn jdk_major(version: &str) -> Option<u32> {
     let mut parts = version.trim_matches('"').split('.');
     let mut major: u32 = parts.next()?.parse().ok()?;
     if major == 1 {
-        // Legacy "1.8.0_302" style version strings.
         let minor: String = parts
             .next()?
             .chars()
@@ -3870,8 +3593,6 @@ fn has_boundary_token(haystack_lower: &str, needle_lower: &str) -> bool {
     false
 }
 
-/// Returns `(thread_port_match, body_port_match)`. Thread pools like
-/// `[http-nio-7017-exec-6]` positively identify the owning JVM thread.
 fn match_port_markers(line: &str, lower: &str, port: u16) -> (bool, bool) {
     let p_str = port.to_string();
     let thread_dash = format!("-{p_str}-");
@@ -3938,7 +3659,6 @@ fn classify_shared_line(line: &str, target_idx: usize, matchers: &[SharedMatcher
             thread_port_hit |= tp;
             body_port_hit |= bp;
         }
-        // Thread/startup identity always belongs to the JVM executing that line.
         if pid_hit || main_hit || thread_port_hit {
             return Some(m.pid);
         }
@@ -4054,8 +3774,6 @@ fn is_stack_continuation_line(plain: &str) -> bool {
         || trimmed.starts_with("... ")
 }
 
-/// Filter log lines by minimum severity (`All`, `WarnPlus`, `ErrorOnly`) while
-/// preserving multi-line exception stack traces attached to matching records.
 pub(crate) fn filter_lines_by_level(lines: Vec<String>, level: LogLevelFilter) -> Vec<String> {
     if level == LogLevelFilter::All {
         return lines;

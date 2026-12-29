@@ -1,71 +1,36 @@
 # tspb configuration example.
 # Copy to the path printed by `tspb --init-config`, or run that command
-# to generate a default file automatically.
+# to generate a minimal file automatically.
 #
-# The default workflow needs NO config at all:
+# Most users need NO config at all:
 #   cd /path/to/your-spring-repo && tspb
-# It indexes the toolchains, locates the repository enclosing the current
-# directory, keeps only launchable Spring Boot modules and opens the TUI.
 
-# Project scan roots. Empty = auto-detect the repository containing cwd.
-# Fill in explicit paths (or use --root) to index a fixed set of trees instead:
-# scan_roots = [
-#   "/path/to/repo-a",
-#   "/path/to/repo-b",
-# ]
+# Project scan roots. Empty (default) = auto-detect the repository enclosing cwd.
 scan_roots = []
 
-# Max directory depth for project discovery. 6 covers nested multi-module repos.
-max_depth = 6
-
-# true = index only scan_roots / cwd, never IDEA's historical recent projects.
-# `--wide` flips this to false for global discovery.
-strict_roots = true
-
-# true = list only modules with their own @SpringBootApplication main class
-# (parent poms and api/biz libraries are hidden). `--all-modules` disables it.
-# If a tree has no main class at all, the tool falls back to all Spring modules.
-launchable_only = true
-
-# Prefix chord. Only ctrl+<char> is supported.
-prefix = "ctrl+b"
-
-# Preferred toolchain, matched case-insensitively as a substring of the name.
-# Leave commented out to auto-pick: a JDK whose major version matches the
-# project's <java.version> (inherited from parent poms), else JDK >= 17,
-# then IDEA-bundled Maven.
+# Preferred toolchain by name (leave commented out to auto-match from .idea / pom.xml).
 # preferred_jdk = "temurin-17"
 # preferred_maven = "IDEA Maven"
 
-# Extra arguments appended to every launch.
-extra_args = []
+# Unified build strategy on launch:
+#   "auto"   = smart incremental pre-build when sources changed (default)
+#   "skip"   = fast launch without compiling (falls back if compiled classes are missing)
+#   "always" = always run full reactor pre-build + compile
+build_mode = "auto"
+
+# Low-memory fast-boot JVM preset (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1`, etc.).
+eco_mode = false
 
 # Lines kept in the in-memory log ring buffer per managed process.
 log_capacity = 2000
 
-# Milliseconds between UI redraws / event polls.
-tick_ms = 250
+# Extra arguments appended to every launch.
+extra_args = []
 
-# Exclude the IDEA-bundled JetBrains Runtime (JBR) from the JDK list.
-skip_jbr = false
-
-# In a multi-module Maven repo, run an incremental upstream install
-# (`mvn -pl <module> -am -DskipTests -Dspring-boot.repackage.skip=true install`)
-# at the reactor root before `spring-boot:run`, so edits in sibling modules
-# (e.g. `*-api`, `*-biz`) are compiled and picked up on start/restart.
-build_reactor_deps = true
-
-# Compile before launching with `Enter` / `R` (default: true).
-# Set to false (or pass `--no-build`) to skip reactor pre-build and source
-# compilation by default; press `f` for a one-off no-build launch or `B` to
-# force a full rebuild. Automatically falls back to compiling if compiled
-# classes are missing.
-build_on_launch = true
-
-# Low-memory fast-boot JVM preset (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1`, etc.).
-# Toggleable at any time inside the TUI with `E`, or via `--eco` on the CLI.
-eco_mode = false
-
-# Force Spring Boot ANSI colour output (`SPRING_OUTPUT_ANSI_ENABLED=ALWAYS`) so
-# logs stay colourised inside the TUI pane.
-color_output = true
+# --- Advanced defaults (rarely needed) ---
+# max_depth = 6
+# tick_ms = 250
+# skip_jbr = false
+# strict_roots = true
+# launchable_only = true
+# color_output = true

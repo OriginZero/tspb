@@ -8,7 +8,7 @@
 
 A terminal launcher for Spring Boot, written in Rust. It indexes your JDKs, Maven installs and launchable modules, starts one with a single key, and keeps the log right next to it — then gives the memory back when you quit.
 
-The interaction model is deliberately terminal-native: one static binary, keyboard first, a **prefix key** that keeps TUI shortcuts away from the program inside the pane, grouped workspaces, status marks, a Goto picker, `/` filtering, mouse support, and detach that leaves your app running.
+The interaction model follows modern TUI conventions (`lazygit`, `k9s`, `process-compose`): one static binary, zero learning curve, **opens directly focused on the Services list**, dual-pane layout (Services + Live Log), `Tab` to switch focus, **~10 core keys + `x` Context Action Palette + `c` Unified Config Drawer**, `/` filtering, mouse support, and detach that leaves apps running.
 
 ![tspb UI](docs/images/tspb.png)
 
@@ -93,9 +93,9 @@ It then:
 1. **Indexes the environment** — JDK / Maven from environment variables, `PATH`, common install locations, IDEA's bundled JBR and Maven, and IDEA's `jdk.table.xml`; plus running Spring Boot Java processes.
 2. **Locates the repository root** — walks up from the current directory to the `.git` root or the outermost Maven/Gradle aggregator pom. Run it from any submodule and the whole repository is still indexed.
 3. **Picks the launchable items** — only modules with a `@SpringBootApplication` main class, excluding parent / aggregator / api / biz dependency modules; `<java.version>` is read to match a JDK, and IDEA run configurations under the repository root `.idea` are bound to their modules.
-4. **Opens the TUI** — a two-layer Vim-style keyboard model: you start on the **PANES** layer with **nothing selected**; `h/j/k/l` picks WORKSPACES / ITEMS / LOG, `Enter` enters that window's **CONTENT** layer where `h/j/k/l` navigates inside the window, and `Esc` returns to PANES. Logs stream live in the LOG pane.
+4. **Opens the TUI ready to act** — opens directly focused on the **Services** pane (no empty pane layer, no prefix chords): `j/k` picks a service, `Enter` starts it (or focuses Live Log if running), `Tab` switches between Services and Live Log, `p` switches Profile/YML, `c` opens the unified Run Configuration drawer, and `x` opens the searchable Context Action Palette.
 
-The `@<directory>` tag in the header is the repository root of this index, and the `PANES` / `CONTENT:ITEMS` label shows the current layer; the status bar lists the keys for that layer. If nothing launchable is found, it tells you to change directory or pass `--root`.
+The `@<directory>` tag in the header shows the indexed repository root next to the `[1] Services` and `[2] Running` tabs, current build mode, and total JVM RAM; the footer displays the core shortcuts for the active pane. If nothing launchable is found, it tells you to change directory or pass `--root`.
 
 ## What it scans
 
@@ -139,6 +139,8 @@ Toolchain: `rust-toolchain.toml` only pins the `stable` channel and the `rustfmt
 | `--root DIR [DIR...]` | Index these trees instead of auto-locating from cwd |
 | `--wide` | Global discovery: configured global roots plus IDEA recent projects (slower, many projects) |
 | `--all-modules` | Also list non-launchable parent / library modules |
+| `--build MODE` | Unified build strategy: `auto` (default incremental) / `skip` (fast launch) / `always` (full rebuild) |
+| `--no-build` | Shorthand for `--build skip` |
 | `--no-build-deps` | Skip pre-building Maven reactor dependencies before launch |
 | `--eco` | Enable the low-memory fast-boot JVM preset (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`) |
 | `--max-depth N` | Project scan depth, default 6 (fits multi-module trees) |
@@ -209,115 +211,72 @@ Scanning IDEA installs, many JDKs/Mavens and a deep multi-module tree can take a
 
 The scan runs on a worker thread; the TUI is swapped in as soon as the inventory is ready. `--scan-only` / `--launch` skip the splash and scan synchronously.
 
-## Interaction (two-layer Vim model)
+## Interaction (modern dual-pane TUI)
 
-> One key press produces exactly one action: Windows terminals report both key-down and key-up for every press, and enhanced terminals add auto-repeat on long presses. Those phantom events are dropped before the state machine, so `j/k` never skips two rows, `/` filtering never doubles characters, and `Enter` never starts two processes. Releasing `ctrl+b` does not cancel the prefix you just pressed.
+> One key press produces exactly one action: Windows key-up events and enhanced-terminal auto-repeats are dropped before the state machine, so `j/k` never skips two rows, `/` never doubles characters, and `Enter` never starts two processes.
 
-### PANES layer (the default)
+Design principle: **~10 high-frequency keys directly on the keyboard, every power/secondary action inside the searchable `x` Action Palette, and all toolchain/override settings consolidated in the `c` Run Configuration Drawer**. Press `?` to see the entire keymap on one screen without scrolling.
 
-**Nothing is selected on startup**: WORKSPACES / ITEMS / LOG all have dim borders and no list row is highlighted. Use `h/j/k/l` (or the arrow keys) to pick a window — the chosen border turns yellow and shows `[Enter]` — then press `Enter`.
-
-| Key | Action |
-| --- | --- |
-| `h` / `←` | Select WORKSPACES on the left |
-| `l` / `→` | Select ITEMS |
-| `j` / `↓` | Select LOG below |
-| `k` / `↑` | Select ITEMS above |
-| `Enter` | Enter the selected window (ITEMS if nothing was picked yet) |
-| `z` | Full screen the selected window without entering it |
-| `Esc` | Clear filter / status filter / zoom / toast message |
-| `?` / `r` / `q` / `Q` | Help / rescan / detach / stop everything and quit |
-
-### CONTENT layer (inside a window)
-
-Once a window is active, the same `h/j/k/l` only act **inside that window**; the header shows `CONTENT:ITEMS` and the status bar switches to that window's keys.
-
-| Window | Key | Action |
-| --- | --- | --- |
-| ITEMS | `j/k` | Move the selection |
-| ITEMS | `h/l` | Previous / next workspace |
-| ITEMS | `Enter` | Launch, open the log of a running app, or set the default JDK / Maven |
-| WORKSPACES | `j/k/h/l` | Switch workspace (All / Running / Projects / toolchain views) |
-| LOG | `j/k` | Move the log line cursor |
-| LOG | `h/l` | Page up / page down |
-| Any window | `z` | Full screen this window, hiding the others (`z` again to restore) |
-| Any | `Esc` | Back to PANES (cancels the visual selection first) |
-
-### LOG: which service am I looking at?
-
-Every launched service owns its own ring buffer (`log_capacity` lines) filled by two reader threads, one for stdout and one for stderr, so several services can boot at once without their output mixing. **The pane follows the cursor**: move the selection onto another `RUNNING` entry and DETAIL plus LOG switch to that stream immediately — no `Enter` needed — with the scroll position reset to the live tail. Rows without a stream (JDKs, Mavens, projects that are not running) keep the last stream instead of blanking the pane. Two launch configurations of the same module stay apart because the pid, not the path, identifies the stream, and DETAIL repeats the pid currently shown in LOG.
-
-Because buffers are bounded, a service you have not looked at for a long time has dropped its earliest lines; `Enter` on its row re-opens what is still buffered.
-
-### LOG: copy, line selection, scrollbar
-
-The pane is in `FOLLOW` while it tails the live stream: every new line scrolls in and the cursor stays on the last line, so the status bar counter and `y` never point at a stale line. Entering the pane does not change that. Any manual move (`j`/`k`, `h`/`l`, `v`, `g`) freezes the view into `SCROLL` and **copying never scrolls it**: a yank keeps the cursor and the viewport exactly where they are, even while output keeps arriving. `G` / `End` / `F` go back to the tail and re-arm `FOLLOW`.
-
-The app's own colour codes (`\x1b[34mINFO \x1b[0;39m`) are parsed by [ansi-to-tui](https://crates.io/crates/ansi-to-tui) into real cell styles, so INFO / WARN / ERROR keep the colours your logger chose. Lines without codes (Maven, plain `println`) fall back to the pane's keyword rules. Anything that leaves the pane as text — the clipboard, `--launch` output — is flattened back to plain text, so escape parameters never show up as a literal `[34m`.
-
-The scrollbar on the right shows where the line cursor sits in the whole log, and the reverse-video line is what `y` copies.
+### Global keys
 
 | Key | Action |
 | --- | --- |
-| `/` then `n` / `N` | Search inside the active log stream (case-insensitive highlight) and jump next / previous match |
-| `L` | Cycle log severity filter (`ALL → WARN+ → ERROR`), preserving attached multi-line stack traces |
-| `]` / `[` | Jump directly to the next / previous error or exception line |
-| `S` | Save / export the active log stream (plain text) to a local `.log` file |
-| `Enter` | Insert blank separator line(s) at tail (IDEA-style) |
-| `C` / `Ctrl+L` / Right-click | Clear the active log / open the LOG context menu |
-| `y` | Copy the current line to the system clipboard |
-| `v` | Enter `VISUAL` line selection, extend with `j/k`, then `y` to copy the range |
-| `Y` | Copy the whole log |
-| `g` / `G` / `End` / `F` | First line / back to the live tail / back to the live tail |
-| `Esc` | Cancel VISUAL, or return to PANES |
+| `Tab` | Switch focus between **Services** and **Live Log** |
+| `1` / `2` | Switch view tab: `[1] Services` (deduplicated unified list) / `[2] Running` |
+| `z` | Zoom / restore the active pane |
+| `x` or `:` | Open the searchable **Context Action Palette** (auto-pins port-conflict fix on failure) |
+| `?` | Toggle the 1-screen keymap reference |
+| `q` / `Q` / `Ctrl+C` | Detach (keep running) / Stop all managed apps & quit / Quit |
 
-Copying uses the system clipboard (an X11 session keeps the clipboard owner until the program exits). When no clipboard is available (remote or headless session) the text is written to `tspb-clipboard.txt` in the temp directory and the path is shown in the status bar, so nothing is lost. The mouse wheel scrolls the LOG pane (scrolling back to the bottom re-arms `FOLLOW`), clicking a line moves the cursor there, right-clicking opens the LOG menu (`Clear All`, `Insert Blank Line`, `Copy Line`, `Copy All`, `Scroll to End`), and clicking any window enters its CONTENT layer directly.
-
-### Prefix (default `ctrl+b`)
-
-Press the prefix, release it, then press a key — that key belongs to the TUI and never reaches the process inside the log pane. In this model, prefix window jumps go **straight into** the target window's CONTENT layer.
+### Services pane (default focus on startup)
 
 | Key | Action |
 | --- | --- |
-| `prefix ?` | Toggle the key help |
-| `prefix q` | **Detach**: leave the TUI, apps keep running in the background |
-| `prefix Q` | Stop every app started by this TUI, then quit (asks first) |
-| `prefix g` | Goto picker: grouped jump list, type to search |
-| `prefix h/l/j`, `prefix 1/2/3` | Jump into WORKSPACES / ITEMS / LOG CONTENT |
-| `prefix v` or `prefix -` | Split / toggle the live log pane |
-| `prefix x` | Close the log pane |
-| `prefix z` | Zoom the highlighted / current pane to full screen (again, or `Esc` twice, to restore) |
-| `prefix b` | Show / hide the sidebar |
-| `prefix w/n/p` | Switch workspace (All / Running / Projects / Env toolchains / IDEA toolchains) |
-| `prefix r` | Rescan all four categories |
-| `prefix [` | Jump into LOG scroll / copy mode |
+| `j` / `k` (`↓` / `↑`) | Move selection (Live Log follows immediately) |
+| `Enter` | Start service (or batch start marked); if already running, focus its Live Log |
+| `s` / `r` | Stop (asks first when running) / Restart selected or marked services |
+| `p` | Open **Quick Profile / YML Switcher** (`Enter` apply, `r` apply & restart, `c` full config) |
+| `c` | Open **Unified Run Configuration Drawer** (Profile/YML, config file, port, JDK, Maven, IDEA run config, `build_mode`, Eco mode, VM/program args + live command preview) |
+| `/` | Inline filter services (`Enter` keep, `Esc` clear) |
+| `Space` | Toggle multi-select mark for batch start / restart / stop |
+| `Esc` | Clear filter / marks / zoom |
 
-### Other direct keys (global / ITEMS)
+### Context Action Palette (`x` or `:`)
+
+All secondary and power actions live in one searchable menu — zero memorization:
+
+- **Port Conflict Resolver (auto-pinned)**: when a launch fails with `BindException`, `Kill port :N & Retry` is pinned at the top
+- **Force Rebuild & Launch** (one-off `always`) / **Fast Launch — Skip Compile** (one-off `skip`)
+- **Open in Browser** (`http://localhost:<port>`)
+- **Toggle JVM Eco Mode** (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1`)
+- **Cycle Build Mode** (`auto` → `skip` → `always`)
+- **Toggle Layout** (`Stacked` top/bottom ↔ `Split` side-by-side)
+- **Export Log** / **Insert Blank Line** / **Clear Log** / **Rescan Workspace** / **Clear Marks** / **Stop All & Quit**
+
+### Live Log (`less` / `vim` muscle memory)
+
+Every launched service owns an isolated ring buffer (`log_capacity` lines) and the log pane follows the selected service automatically. New output tails in `FOLLOW`; manual scrolling freezes in `SCROLL` and **copying never scrolls the viewport**. `G` jumps to the tail and re-arms `FOLLOW`. ANSI SGR sequences are rendered via [ansi-to-tui](https://crates.io/crates/ansi-to-tui) and flattened to plain text on copy/export.
 
 | Key | Action |
 | --- | --- |
-| `/` | Type a filter (arrow keys move the caret, `Enter` / `Esc` finishes) |
-| `Space` / `u` | Mark / unmark multiple projects for batch start (`Enter`), batch stop (`s`) or batch restart (`R`); `u` clears marks |
-| `p` | Open the **YML / Profile Config Picker** (`application-*.yml`, `bootstrap-*.yml`, custom `.yml` files); `Enter` selects, `R` / `f` / `B` switches and launches/restarts immediately |
-| `o` | Open non-destructive **Launch Overrides** (auto-discovered Spring profile chips, server port, VM options, program args, custom config file) |
-| `E` | Toggle **JVM Eco Mode** (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 -XX:MaxMetaspaceSize=192m`) |
-| `B` | Force a fresh Maven reactor pre-build and launch / restart (bypasses smart unchanged-source skip) |
-| `O` | Open the selected running service (`http://localhost:<port>`) in the default browser |
-| `K` | Kill the OS process occupying a conflicting port (`BindException`) and relaunch immediately |
-| `w` `b` `i` `d` `a` | Filter by `WORKING` / `BLOCKED` / `IDLE` / `DONE`; `a` shows everything |
-| `s` / `R` | Stop / restart the selected (or marked) app (stopping a running process asks first) |
-| `J` / `M` / `c` / `Tab` | Pick JDK / Maven / IDEA run configuration / cycle configurations |
-| `r` / `?` | Async background rescan / help |
-| `g` | Goto picker (in the LOG pane it jumps to the first line) |
-| `q` / `Q` / `Ctrl+C` | Detach / stop everything and quit / quit |
+| `j` / `k`, `h` / `l` | Move line cursor / Page up & down |
+| `g` / `G` (`End` / `F`) | First line / Tail & re-arm `FOLLOW` |
+| `/` then `n` / `N` | Search active log (case-insensitive highlight) and step next / previous match |
+| `L` | Cycle severity filter (`ALL → WARN+ → ERROR`), preserving attached stack traces |
+| `]` / `[` | Jump to next / previous `ERROR` or `Exception` line |
+| `v` / `y` / `Y` | Visual line range / Copy line or selection / Copy all |
+| `c` / `Ctrl+L` / Right-click | Clear active log / Open IDEA-style LOG context menu |
+| `Enter` | Insert blank separator line at tail |
+| `S` | Export active log stream to a local `.log` file |
+| `Esc` | Cancel VISUAL / clear log search / return focus to Services |
 
-Status marks: `● DONE` running, `◐ WORKING` starting, `✖ BLOCKED` failed, `○ IDLE` not started, `⊘ EXITED` exited.
+Status markers: `● RUN` running, `◐ BUILD` / `◐ BOOT` building or starting, `✖ FAIL` failed, `○ STOP` idle/stopped, `⊘ EXIT` exited.
 
 ## Launching an app
 
-1. Run `tspb` in the project directory. You start on PANES with nothing selected; press `l` (or `k`) to pick ITEMS, then `Enter` to enter its CONTENT layer.
-2. Move with `j/k` or narrow with `/` (the list starts on the first launch item of the `PROJECTS` group); `J` / `M` switch JDK and Maven, `c` or `Tab` picks an IDEA run configuration (falling back to a generated `spring-boot:run` / `bootRun`).
-3. Press `Enter`; tspb runs the following in the module directory (`.cmd` files are wrapped with `cmd.exe /C` on Windows):
+1. Run `tspb` in your repository; it opens directly focused on the Services list.
+2. Move with `j/k` or filter with `/`. Press `p` to switch Profile/YML, or `c` to adjust JDK / Maven / Port / Build Mode / VM options.
+3. Press `Enter`; tspb launches the module (wrapping `.cmd` via `cmd.exe /C` on Windows):
 
 ```
 mvn.cmd spring-boot:run \
@@ -327,29 +286,25 @@ mvn.cmd spring-boot:run \
   -Dspring-boot.run.arguments=...
 ```
 
-A `mvnw` / `mvnw.cmd` wrapper in the project wins over a global Maven. Before launching it injects `JAVA_HOME`, prepends `<jdk>/bin` to `PATH`, sets `MAVEN_HOME` / `M2_HOME`, and strips inherited `JAVA_TOOL_OPTIONS` / `_JAVA_OPTIONS`. If the pom declares `<java.version>`, the JDK with that major version is preferred.
+A `mvnw` / `mvnw.cmd` wrapper in the project wins over a global Maven. Before launching it injects `JAVA_HOME`, prepends `<jdk>/bin` to `PATH`, sets `MAVEN_HOME` / `M2_HOME`, and strips inherited `JAVA_TOOL_OPTIONS` / `_JAVA_OPTIONS`.
 
-4. After launch the LOG CONTENT layer opens in `FOLLOW` mode; stdout/stderr stream through a pipe into a bounded ring buffer, and `Started ... in ... seconds` flips the status from `WORKING` to `DONE`. Use `j/k` to scroll back, `y` to copy a line, `v` + `j/k` + `y` to copy a range, `Y` for everything, `G` to return to the live tail.
-5. `s` stops, `R` restarts, `q` detaches. Managed processes write directly to session log files on disk rather than anonymous pipes, so detaching never causes `SIGPIPE` / broken pipes — and reopening `tspb` automatically re-attaches live console logs for still-running detached sessions without any background daemon.
+4. Live logs stream immediately below; `Started ... in ... seconds` flips status to `● RUN`. Press `Tab` to scroll, search, filter, or copy logs.
+5. `s` stops, `r` restarts, `q` detaches. Managed processes write directly to session log files on disk rather than anonymous pipes, so detaching never causes `SIGPIPE` and reopening `tspb` automatically re-attaches live console logs without a daemon.
 
 ## Configuration
 
-`tspb --init-config` prints the config path (Windows: `%APPDATA%\tspb\config.toml`). See [`config.example.toml`](./config.example.toml):
+`tspb --init-config` prints the config path (Windows: `%APPDATA%\tspb\config.toml`). Most workflows need **no config at all**; see [`config.example.toml`](./config.example.toml):
 
 | Field | Meaning |
 | --- | --- |
-| `scan_roots` | Project roots to index; **empty (default) = auto-detect the repository containing cwd**. Explicit paths ignore cwd |
-| `max_depth` | Maximum directory depth, default 6 |
-| `strict_roots` | Default true: index only `scan_roots` / cwd, never IDEA's recent projects; `--wide` sets it false |
-| `launchable_only` | Default true: list only launchable modules; `--all-modules` is equivalent to false |
-| `prefix` | Prefix key, e.g. `ctrl+a` |
-| `preferred_jdk` / `preferred_maven` | Default toolchain (substring match on the name); unset means match the pom's java.version |
-| `extra_args` | Arguments appended to every launch |
-| `log_capacity` / `tick_ms` | Log buffer lines / redraw interval |
-| `skip_jbr` | Exclude IDEA's bundled JBR |
-| `build_reactor_deps` | Default true: in multi-module Maven repos, incrementally install upstream reactor dependencies (`-pl <module> -am -B -DskipTests -Dspring-boot.repackage.skip=true install`) before `spring-boot:run`, automatically skipping redundant rebuilds when reactor sources are unchanged (`B` forces rebuild); `--no-build-deps` disables it |
-| `eco_mode` | Default false: enable low-memory fast-boot JVM preset (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`); toggleable live with `E` or `--eco` |
-| `color_output` | Default true: export `SPRING_OUTPUT_ANSI_ENABLED=ALWAYS` so Spring Boot keeps ANSI log colours |
+| `scan_roots` | Project roots to index; **empty (default) = auto-detect the repository containing cwd** |
+| `preferred_jdk` / `preferred_maven` | Default toolchain (unset auto-matches from `.idea` / `pom.xml`) |
+| `build_mode` | Unified build strategy: `auto` (smart incremental), `skip` (fast launch, falls back if classes missing), `always` (full reactor rebuild) |
+| `eco_mode` | Default false: low-memory fast-boot JVM preset (`-Xms64m -Xmx256m -XX:TieredStopAtLevel=1 ...`) |
+| `log_capacity` | Log ring-buffer lines per managed process (default 2000) |
+| `extra_args` | Extra arguments appended to every launch |
+
+> Legacy `config.toml` keys (`build_on_launch`, `build_reactor_deps`, `max_depth`, `skip_jbr`, `color_output`) remain supported for backward compatibility.
 
 ## Known limitations
 

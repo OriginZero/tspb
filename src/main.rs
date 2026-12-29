@@ -63,11 +63,14 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--all-modules") {
         cfg.launchable_only = false;
     }
+    if let Some(bm) = arg_value(&args, "--build").and_then(|v| config::BuildMode::parse(&v)) {
+        cfg.set_build_mode(bm);
+    }
     if args.iter().any(|a| a == "--no-build-deps") {
         cfg.build_reactor_deps = false;
     }
     if args.iter().any(|a| a == "--no-build") {
-        cfg.build_on_launch = false;
+        cfg.set_build_mode(config::BuildMode::Skip);
     }
     if args.iter().any(|a| a == "--eco") {
         cfg.eco_mode = true;
@@ -417,8 +420,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut app::Ap
                 .min(Duration::from_millis(25));
             if poll(wait)? {
                 let ev = read()?;
-                let action =
-                    event::translate(ev, app.prefix_active, app.is_editing(), app.prefix_char);
+                let action = event::translate(ev, app.is_editing());
                 if action == event::Action::Ignored {
                     continue;
                 }
@@ -570,8 +572,9 @@ fn print_cli_help() {
          --root DIR [DIR...]       index this tree instead of the current directory\n  \
          --wide                    index global roots plus IDEA recent projects\n  \
          --all-modules             also list non-launchable parent/library modules\n  \
+         --build MODE              build strategy: auto (default) | skip | always\n  \
+         --no-build                shorthand for --build skip\n  \
          --no-build-deps           skip pre-building Maven reactor dependencies before launch\n  \
-         --no-build                skip compiling sources on launch (falls back if classes missing)\n  \
          --eco                     enable low-memory fast-boot JVM preset (-Xmx256m, C1 JIT)\n  \
          --max-depth N             project scan depth (default 6)\n  \
          --jdk SUBSTRING           force a JDK by name (overrides pom version matching)\n  \
@@ -589,11 +592,10 @@ fn print_cli_help() {
          cd /path/to/your-spring-repo && tspb\n  \
          tspb --root /path/to/your-spring-repo --scan-only\n  \
          tspb --launch your-start-module --watch-seconds 180\n\
-         \nIN THE TUI (Vim layers):\n  \
-         PANES: h/j/k/l pick a window, Enter enters it, Esc clears filters\n  \
-         CONTENT: j/k move, h/l navigate, Enter acts, Esc returns to PANES\n  \
-         LOG: v select, y yank line, Y yank all, scrollbar on the right\n  \
-         ctrl+b prefix still works; ctrl+b ? shows every binding\n\
+         \nIN THE TUI:\n  \
+         Services: j/k move, Enter start/log, s stop, r restart, p profile, c config, / filter\n  \
+         Live Log: j/k scroll, G tail, / search (n/N), L level, [/] error, v/y/Y copy, c clear\n  \
+         Global:   Tab switch pane, 1/2 tabs, z zoom, x Actions Palette, ? help, q detach, Q stop all\n  \
          \nConfig: {}",
         config::Config::path().display()
     );
