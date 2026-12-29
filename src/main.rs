@@ -2,6 +2,7 @@ mod app;
 mod clipboard;
 mod config;
 mod event;
+mod mcp;
 mod model;
 mod progress;
 mod runner;
@@ -80,6 +81,17 @@ fn main() -> Result<()> {
     }
     if let Some(jdk) = arg_value(&args, "--jdk") {
         cfg.preferred_jdk = Some(jdk);
+    }
+
+    if args.first().map(String::as_str) == Some("mcp") {
+        let mut server = mcp::McpServer::new(
+            cfg,
+            mcp::McpOptions {
+                stop_on_exit: args.iter().any(|a| a == "--stop-on-exit"),
+                default_profile: arg_value(&args, "--profile"),
+            },
+        )?;
+        return server.run_stdio();
     }
 
     if args.iter().any(|a| a == "--scan-only" || a == "--dump") {
@@ -354,39 +366,10 @@ fn launch_cli(mut cfg: config::Config, args: &[String], pattern: &str) -> Result
         .is_some_and(|m| m.state == RunState::Failed)
     {
         let logs = app.runner.logs_for(&id);
-        let causes = [
-            "Caused by:",
-            "APPLICATION FAILED TO START",
-            "CommunicationsException",
-            "Connection refused",
-            "BindException",
-            "init datasource error",
-            "Error creating bean",
-            "UnknownHostException",
-        ];
-        let plain: Vec<String> = logs.iter().map(|l| runner::plain_text(l)).collect();
-        let mut hints: Vec<String> = plain
-            .iter()
-            .filter(|l| causes.iter().any(|k| l.contains(k)) && !l.trim_start().starts_with("at "))
-            .cloned()
-            .collect();
-        if hints.is_empty() {
-            // Fall back to Maven's own errors, skipping boilerplate help lines.
-            hints = plain
-                .iter()
-                .filter(|l| {
-                    l.contains("ERROR")
-                        && !l.contains("[Help ")
-                        && !l.contains("To see the full stack trace")
-                        && !l.contains("Re-run Maven")
-                })
-                .cloned()
-                .collect();
-        }
-        let start = hints.len().saturating_sub(5);
+        let hints = runner::extract_diagnosis(&logs, 5);
         println!("diagnosis (last error lines):");
-        for h in hints.drain(start..) {
-            println!("  {}", h.trim());
+        for h in hints {
+            println!("  {h}");
         }
     }
     let live_pid = app.runner.managed.get(&id).map(|m| m.pid).unwrap_or(pid);
@@ -566,6 +549,7 @@ fn print_cli_help() {
          tspb                            index cwd's project tree, then open the TUI\n  \
          tspb --scan-only                print discovered toolchains, launch items and processes\n  \
          tspb --launch NAME              start one project headlessly and stream its log\n  \
+         tspb mcp                        run MCP JSON-RPC 2.0 server over stdio for AI Agents\n  \
          tspb --wide                     index every configured/IDEA project tree\n  \
          tspb --init-config              write a default config.toml and exit\n  \
          tspb update                     replace this binary with the latest release\n  \
@@ -583,7 +567,8 @@ fn print_cli_help() {
          --profile PROFILES        activate Spring profile(s) (e.g. dev or dev,local)\n  \
          --yml FILE                select a discovered YML config (e.g. application-prod.yml) or path for --launch\n  \
          --watch-seconds N         log window for --launch (default 90)\n  \
-         --detach                  keep the --launch process running on exit\n\
+         --detach                  keep the --launch process running on exit\n  \
+         --stop-on-exit            (mcp) stop managed processes when MCP client disconnects\n\
          \nUPDATE:\n  \
          tspb update               fetch the latest release and replace this binary\n  \
          tspb update --version TAG install a specific release (with or without the v)\n  \

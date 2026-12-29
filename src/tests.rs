@@ -5697,3 +5697,428 @@ fn rescan_is_debounced_against_rapid_triggers() {
     );
     assert!(!app.is_rescanning());
 }
+
+#[test]
+fn mcp_protocol_handshake_tools_resources_and_errors() {
+    use crate::mcp::{McpOptions, McpServer};
+    use serde_json::{Value, json};
+
+    let tmp = std::env::temp_dir().join(format!("tspb-mcp-proto-{}", std::process::id()));
+    let manifest = tmp.join("sessions.toml");
+    let mut server = McpServer::with_inventory(
+        Config::default(),
+        fake_inventory(),
+        manifest,
+        McpOptions::default(),
+    );
+
+    // 1. initialize handshake negotiates supported protocol version.
+    let init_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": { "name": "test-agent", "version": "1.0" }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("initialize returns a response"),
+    )
+    .unwrap();
+    assert_eq!(init_reply["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init_reply["result"]["serverInfo"]["name"], "tspb");
+    assert!(init_reply["result"]["capabilities"]["tools"].is_object());
+
+    // 2. Notification must NEVER return a response frame.
+    assert!(
+        server
+            .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .is_none()
+    );
+    assert!(server.initialized);
+
+    // 3. ping returns empty object.
+    let ping: Value = serde_json::from_str(
+        &server
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ping["result"], json!({}));
+
+    // 4. tools/list advertises all 7 expected tools with JSON Schemas.
+    let tools_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let tool_names: Vec<&str> = tools_reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "list_services",
+            "start_service",
+            "restart_service",
+            "stop_service",
+            "get_logs",
+            "resolve_port_conflict",
+            "rescan_workspace",
+        ]
+    );
+
+    // 5. resources/list & resources/read expose workspace JSON.
+    let res_list: Value = serde_json::from_str(
+        &server
+            .handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        res_list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["uri"] == "tspb://workspace")
+    );
+    let res_read: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"tspb://workspace"}}"#,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let ws_text = res_read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(ws_text.contains("demo-app"));
+
+    // 6. Protocol errors (-32700 parse, -32601 unknown method) & domain error (isError: true).
+    let bad_json: Value = serde_json::from_str(&server.handle_line("{not-json").unwrap()).unwrap();
+    assert_eq!(bad_json["error"]["code"], -32700);
+
+    let unknown: Value = serde_json::from_str(
+        &server
+            .handle_line(r#"{"jsonrpc":"2.0","id":6,"method":"no/such/method"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    let missing_svc: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"start_service","arguments":{"service":"ghost-svc"}}}"#,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(missing_svc["result"]["isError"], true);
+    assert!(
+        missing_svc["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("demo-app")
+    );
+}
+
+#[test]
+fn mcp_start_restart_get_logs_and_stop_real_service() {
+    use crate::mcp::{McpOptions, McpServer};
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let tmp = std::env::temp_dir().join(format!("tspb-mcp-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let svc_dir = tmp.join("order-svc");
+    let res_dir = svc_dir.join("src/main/resources");
+    let bin_dir = tmp.join("bin");
+    fs::create_dir_all(&res_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(
+        res_dir.join("application-dev.yml"),
+        "server:\n  port: 8081\n",
+    )
+    .unwrap();
+    fs::write(
+        res_dir.join("application-prod.yml"),
+        "server:\n  port: 8082\n",
+    )
+    .unwrap();
+
+    let win = "@echo off\r\n\
+        echo \u{1b}[34mINFO \u{1b}[0;39m ARGS=%*\r\n\
+        echo 2026-12-29 18:00:01 WARN  Slow cache warm-up\r\n\
+        echo 2026-12-29 18:00:02 ERROR OrderService failed once\r\n\
+        echo     at com.example.OrderService.load(OrderService.java:42)\r\n\
+        echo 2026-12-29 18:00:03 INFO  Started OrderApp in 0.2 seconds\r\n\
+        ping -n 30 127.0.0.1 >nul\r\n";
+    let unix = "#!/bin/sh\n\
+        printf '\\033[34mINFO \\033[0;39m ARGS=%s\\n' \"$*\"\n\
+        echo '2026-12-29 18:00:01 WARN  Slow cache warm-up'\n\
+        echo '2026-12-29 18:00:02 ERROR OrderService failed once'\n\
+        echo '    at com.example.OrderService.load(OrderService.java:42)'\n\
+        echo '2026-12-29 18:00:03 INFO  Started OrderApp in 0.2 seconds'\n\
+        sleep 30\n";
+    let mvn = write_fake_mvn(&bin_dir, "mcp-mvn", win, unix);
+
+    let inv = Inventory {
+        jdks: vec![Jdk {
+            name: "temurin-17".into(),
+            home: tmp.clone(),
+            version: "17.0.9".into(),
+            java: tmp.join("java"),
+            origin: Origin::Env,
+        }],
+        mavens: vec![mvn],
+        projects: vec![Project {
+            name: "order-svc".into(),
+            path: svc_dir.clone(),
+            build: BuildTool::Maven,
+            has_wrapper: false,
+            main_class: Some("com.example.OrderApp".into()),
+            java_version: Some(17),
+            idea_jdk_name: None,
+            launch_configs: vec![launch_config("spring-boot:run", "auto")],
+            origin: Origin::Project,
+        }],
+        running: vec![],
+    };
+
+    let manifest = tmp.join("sessions.toml");
+    let mut server = McpServer::with_inventory(
+        Config {
+            build_reactor_deps: false,
+            ..Default::default()
+        },
+        inv,
+        manifest.clone(),
+        McpOptions {
+            stop_on_exit: true,
+            default_profile: None,
+        },
+    );
+
+    let call = |server: &mut McpServer, id: u32, name: &str, args: Value| -> Value {
+        let raw = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            envelope["result"]["isError"], false,
+            "tool {name} returned error: {envelope}"
+        );
+        let text = envelope["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    };
+
+    // 1. list_services sees stopped service + discovered configs.
+    let list = call(&mut server, 1, "list_services", json!({}));
+    assert_eq!(list["services"][0]["name"], "order-svc");
+    assert_eq!(list["services"][0]["state"], "STOP");
+
+    // 2. start_service waits until Started ... and persists live session manifest.
+    let started = call(
+        &mut server,
+        2,
+        "start_service",
+        json!({
+            "service": "order-svc",
+            "profile": "prod",
+            "port": 8099,
+            "wait_ready_seconds": 8
+        }),
+    );
+    assert_eq!(started["status"], "RUN");
+    let pid1 = started["pid"].as_u64().unwrap();
+    assert!(
+        manifest.is_file(),
+        "live session manifest persisted for TUI sharing"
+    );
+    let tail_joined = started["tail_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        tail_joined.contains("prod"),
+        "profile forwarded: {tail_joined}"
+    );
+    assert!(
+        tail_joined.contains("--server.port=8099"),
+        "port forwarded: {tail_joined}"
+    );
+    assert!(!tail_joined.contains("\u{1b}"), "ANSI codes stripped");
+
+    // 3. Repeated start_service is idempotent (already_running: true).
+    let again = call(
+        &mut server,
+        3,
+        "start_service",
+        json!({ "service": "order-svc" }),
+    );
+    assert_eq!(again["already_running"], true);
+    assert_eq!(again["pid"].as_u64().unwrap(), pid1);
+
+    // 4. get_logs filters severity while preserving stack trace and supports since_line.
+    let err_logs = call(
+        &mut server,
+        4,
+        "get_logs",
+        json!({ "service": "order-svc", "level": "error" }),
+    );
+    let err_lines: Vec<&str> = err_logs["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        err_lines
+            .iter()
+            .any(|l| l.contains("OrderService failed once"))
+            && err_lines.iter().any(|l| l.contains("OrderService.java:42"))
+            && !err_lines.iter().any(|l| l.contains("Slow cache")),
+        "expected ERROR + stack trace without WARN: {err_lines:#?}"
+    );
+    let next_line = err_logs["next_line"].as_u64().unwrap();
+    let incr = call(
+        &mut server,
+        5,
+        "get_logs",
+        json!({ "service": "order-svc", "level": "error", "since_line": next_line }),
+    );
+    assert_eq!(incr["returned_lines"], 0);
+
+    // 5. restart_service stops pid1 and launches fresh pid2 with dev profile.
+    let restarted = call(
+        &mut server,
+        6,
+        "restart_service",
+        json!({
+            "service": "order-svc",
+            "profile": "dev",
+            "wait_ready_seconds": 8
+        }),
+    );
+    assert_eq!(restarted["status"], "RUN");
+    let pid2 = restarted["pid"].as_u64().unwrap();
+    assert_ne!(pid2, pid1, "restart must produce a new process pid");
+
+    // 6. stop_service stops cleanly.
+    let stopped = call(
+        &mut server,
+        7,
+        "stop_service",
+        json!({ "service": "order-svc" }),
+    );
+    assert_eq!(stopped["status"], "STOP");
+    assert!(server.runner.managed.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mcp_failed_launch_returns_diagnosis_and_port_conflict() {
+    use crate::mcp::{McpOptions, McpServer};
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let tmp = std::env::temp_dir().join(format!("tspb-mcp-fail-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let svc_dir = tmp.join("broken-svc");
+    let bin_dir = tmp.join("bin");
+    fs::create_dir_all(&svc_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let win = "@echo off\r\n\
+        echo APPLICATION FAILED TO START\r\n\
+        echo Web server failed to start. Port 18099 was already in use.\r\n\
+        exit /b 1\r\n";
+    let unix = "#!/bin/sh\n\
+        echo 'APPLICATION FAILED TO START'\n\
+        echo 'Web server failed to start. Port 18099 was already in use.'\n\
+        exit 1\n";
+    let mvn = write_fake_mvn(&bin_dir, "mcp-fail-mvn", win, unix);
+
+    let inv = Inventory {
+        jdks: vec![Jdk {
+            name: "temurin-17".into(),
+            home: tmp.clone(),
+            version: "17.0.9".into(),
+            java: tmp.join("java"),
+            origin: Origin::Env,
+        }],
+        mavens: vec![mvn],
+        projects: vec![Project {
+            name: "broken-svc".into(),
+            path: svc_dir,
+            build: BuildTool::Maven,
+            has_wrapper: false,
+            main_class: Some("com.example.BrokenApp".into()),
+            java_version: Some(17),
+            idea_jdk_name: None,
+            launch_configs: vec![launch_config("spring-boot:run", "auto")],
+            origin: Origin::Project,
+        }],
+        running: vec![],
+    };
+
+    let mut server = McpServer::with_inventory(
+        Config {
+            build_reactor_deps: false,
+            ..Default::default()
+        },
+        inv,
+        tmp.join("sessions.toml"),
+        McpOptions::default(),
+    );
+
+    let raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_service",
+                    "arguments": { "service": "broken-svc", "wait_ready_seconds": 8 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let envelope: Value = serde_json::from_str(&raw).unwrap();
+    let payload: Value =
+        serde_json::from_str(envelope["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["status"], "FAIL");
+    assert_eq!(payload["port_conflict"]["port"], 18099);
+    let diag = payload["diagnosis"].as_array().unwrap();
+    assert!(
+        diag.iter()
+            .any(|l| l.as_str().unwrap_or("").contains("Port 18099")),
+        "expected port conflict line in diagnosis: {diag:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

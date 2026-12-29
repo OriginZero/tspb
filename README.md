@@ -168,6 +168,38 @@ tspb --launch your-start-module --watch-seconds 180
 
 On failure, `--launch` also prints a `diagnosis` block that picks the real root cause out of the log (`Caused by:`, `CommunicationsException`, `BindException`, …) instead of Maven's generic help text.
 
+## MCP Server (for AI Agents)
+
+`tspb mcp` exposes a standard **MCP over stdio (JSON-RPC 2.0)** server so AI coding agents (Claude Code, Cursor, Antigravity, etc.) can discover modules, switch profiles, start/restart/stop services, and read filtered plain-text logs with root-cause diagnosis — with zero daemon overhead.
+
+Add to your MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "tspb": {
+      "command": "tspb",
+      "args": ["mcp", "--root", "/path/to/your-spring-repo"]
+    }
+  }
+}
+```
+
+> By default, disconnecting the MCP client **detaches** running services (persisting live console logs in `sessions.toml` so opening the `tspb` TUI immediately attaches to them). Pass `--stop-on-exit` to stop all MCP-launched services on disconnect.
+
+Exposed tools & resources:
+
+| Tool / Resource | Description |
+| --- | --- |
+| `list_services` | List launchable modules, discovered profiles/YMLs, live state (`RUN`/`BUILD`/`BOOT`/`FAIL`/`STOP`), PID, ports, RAM, and toolchains |
+| `start_service` | Start a service with optional `profile`, `yml`, `port`, `jdk`, `build_mode`, `eco`, `kill_port_conflict`, and `wait_ready_seconds` (returns status, ports, or `diagnosis`) |
+| `restart_service` | Gracefully stop an existing managed or workspace-matched instance and relaunch with optional overrides |
+| `stop_service` | Gracefully stop a service or all managed services (`all: true`), strictly scoped to the indexed repository |
+| `get_logs` | Read ANSI-stripped logs with severity filtering (`all`/`warn`/`error`, keeping stack traces), `search`, `tail`, and incremental `since_line` |
+| `resolve_port_conflict` | Identify and stop the process occupying a conflicting port (`BindException`) and optionally relaunch |
+| `rescan_workspace` | Re-index modules, toolchains, and running Java processes |
+| `tspb://workspace` / `tspb://services/{name}/logs` | Read-only MCP Resources for workspace topology and service logs |
+
 ## Updating
 
 ```bash

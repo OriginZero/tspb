@@ -168,6 +168,38 @@ tspb --launch your-start-module --watch-seconds 180
 
 `--launch` 在失败时会额外打印 `diagnosis`，从日志里挑出 `Caused by:` / `CommunicationsException` / `BindException` 等根因行，而不是 Maven 的通用帮助文本。
 
+## MCP Server（供 AI Agents 控制）
+
+`tspb mcp` 通过标准 **MCP over stdio（JSON-RPC 2.0）** 暴露本地 Spring Boot 运行时，让 Claude Code、Cursor、Antigravity 等 AI Agent 直接发现模块、切换 Profile、启动/重启/停止服务并拉取去噪后的日志与报错根因，无需引入守护进程。
+
+在 MCP 客户端配置中添加：
+
+```json
+{
+  "mcpServers": {
+    "tspb": {
+      "command": "tspb",
+      "args": ["mcp", "--root", "/path/to/your-spring-repo"]
+    }
+  }
+}
+```
+
+> 默认在 MCP 会话断开时 **detach 保活**（已启动服务继续运行，且实时写入 `sessions.toml`，随时打开 `tspb` TUI 即可接管查看实时日志）；若希望随会话结束自动停服，可追加 `--stop-on-exit`。
+
+暴露的工具与资源：
+
+| Tool / Resource | 说明 |
+| --- | --- |
+| `list_services` | 列出所有可启动模块、可用 Profile/YML、实时状态（`RUN`/`BUILD`/`BOOT`/`FAIL`/`STOP`）、PID、端口、内存与工具链 |
+| `start_service` | 按模块名启动（支持 `profile`/`yml`/`port`/`jdk`/`build_mode`/`eco`/`kill_port_conflict`/`wait_ready_seconds`），默认等待就绪或返回根因 `diagnosis` |
+| `restart_service` | 优雅停止现有实例（托管或仓库内外部进程）并按新参数重新拉起 |
+| `stop_service` | 优雅停止指定服务或全部托管服务（`all: true`），作用域限定在当前仓库服务，防止误杀无关进程 |
+| `get_logs` | 拉取去 ANSI 纯文本日志，支持 `level`（`all`/`warn`/`error`，自动保留异常栈）、`search`、`tail` 与增量 `since_line` |
+| `resolve_port_conflict` | 识别失败日志中的 `BindException` 端口占用进程，释放端口并可选自动重拉 |
+| `rescan_workspace` | 重新扫描仓库模块、工具链与运行中进程 |
+| `tspb://workspace` / `tspb://services/{name}/logs` | 只读 MCP Resources，供客户端直接挂载工作区拓扑与服务日志 |
+
 ## 更新
 
 ```bash

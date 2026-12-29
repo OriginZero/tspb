@@ -3255,6 +3255,11 @@ impl App {
                             let is_building = managed.is_building();
                             let pid = managed.pid;
                             let id = self.runner.insert_managed(managed);
+                            #[cfg(not(test))]
+                            self.runner.record_live_session_to(
+                                &id,
+                                &crate::runner::default_manifest_path(),
+                            );
                             self.selected_log_id = Some(id.clone());
                             self.selected_log_pid = Some(pid);
                             self.shown_log_id = Some(id);
@@ -4052,7 +4057,7 @@ impl App {
 }
 
 /// Match a configured/IDEA JDK name against discovered JDKs.
-fn find_jdk_by_name<'a>(jdks: &'a [Jdk], wanted: &str) -> Option<(usize, &'a Jdk)> {
+pub(crate) fn find_jdk_by_name<'a>(jdks: &'a [Jdk], wanted: &str) -> Option<(usize, &'a Jdk)> {
     let w = wanted.trim();
     if w.is_empty() {
         return None;
@@ -4072,7 +4077,63 @@ fn find_jdk_by_name<'a>(jdks: &'a [Jdk], wanted: &str) -> Option<(usize, &'a Jdk
         .find(|(_, j)| j.name.to_lowercase().contains(&w_lower))
 }
 
-fn jdk_major(version: &str) -> Option<u32> {
+pub(crate) fn match_running_project_in(projects: &[Project], app: &RunningApp) -> Option<usize> {
+    if let Some(wd) = app.work_dir.as_deref()
+        && let Some(pi) = projects.iter().position(|p| p.path == wd)
+    {
+        return Some(pi);
+    }
+    let main_class = app.main_class.as_str();
+    let short = main_class.rsplit('.').next().unwrap_or(main_class);
+    let cmd_norm = app.cmdline.replace('\\', "/").to_lowercase();
+    let matches_main = |p: &Project| {
+        p.main_class.as_deref() == Some(main_class)
+            || p.launch_configs.iter().any(|c| {
+                c.main_class
+                    .as_deref()
+                    .is_some_and(|m| m == main_class || m.rsplit('.').next() == Some(short))
+            })
+    };
+
+    let candidates: Vec<usize> = projects
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| matches_main(p))
+        .map(|(i, _)| i)
+        .collect();
+
+    if candidates.len() > 1 {
+        if let Some(&pi) = candidates.iter().find(|&&i| {
+            let p_norm = projects[i]
+                .path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase();
+            !p_norm.is_empty() && cmd_norm.contains(&p_norm)
+        }) {
+            return Some(pi);
+        }
+        if let Some(&pi) = candidates.iter().find(|&&i| {
+            let p = &projects[i];
+            p.launch_configs.iter().any(|c| {
+                c.main_class.as_deref() == Some(main_class)
+                    && c.idea_module
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case(&p.name))
+            })
+        }) {
+            return Some(pi);
+        }
+    }
+    if let Some(&first) = candidates.first() {
+        return Some(first);
+    }
+    projects
+        .iter()
+        .position(|p| p.name.eq_ignore_ascii_case(&app.name))
+}
+
+pub(crate) fn jdk_major(version: &str) -> Option<u32> {
     let mut parts = version.trim_matches('"').split('.');
     let mut major: u32 = parts.next()?.parse().ok()?;
     if major == 1 {

@@ -743,6 +743,27 @@ impl Runner {
         res
     }
 
+    /// Persist a single live managed process into `manifest_path` so concurrent
+    /// `tspb` TUI / MCP clients can immediately discover and tail its live console log.
+    pub fn record_live_session_to(&self, id: &str, manifest_path: &Path) {
+        let Some(m) = self.managed.get(id) else {
+            return;
+        };
+        if matches!(m.state, RunState::Starting | RunState::Running) && m.log_path.is_file() {
+            persist_detached_records(
+                manifest_path,
+                vec![SessionRecord {
+                    id: m.id.clone(),
+                    label: m.label.clone(),
+                    pid: m.pid,
+                    project_path: m.project_path.clone(),
+                    started_at: m.started_at.clone(),
+                    log_path: m.log_path.clone(),
+                }],
+            );
+        }
+    }
+
     /// Leave processes running when the TUI detaches. Because child stdout/stderr
     /// write directly to session log files on disk (never anonymous pipes),
     /// exiting `tspb` never breaks the subprocess output stream, and the next
@@ -2017,6 +2038,42 @@ fn kill_tree_graceful_pid(pid: u32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Extract the most likely root-cause diagnostic lines from a failed Spring Boot / Maven log.
+pub fn extract_diagnosis(logs: &[String], max_lines: usize) -> Vec<String> {
+    let causes = [
+        "Caused by:",
+        "APPLICATION FAILED TO START",
+        "PortInUseException",
+        "was already in use",
+        "CommunicationsException",
+        "Connection refused",
+        "BindException",
+        "init datasource error",
+        "Error creating bean",
+        "UnknownHostException",
+    ];
+    let plain: Vec<String> = logs.iter().map(|l| plain_text(l)).collect();
+    let mut hints: Vec<String> = plain
+        .iter()
+        .filter(|l| causes.iter().any(|k| l.contains(k)) && !l.trim_start().starts_with("at "))
+        .map(|l| l.trim().to_string())
+        .collect();
+    if hints.is_empty() {
+        hints = plain
+            .iter()
+            .filter(|l| {
+                l.contains("ERROR")
+                    && !l.contains("[Help ")
+                    && !l.contains("To see the full stack trace")
+                    && !l.contains("Re-run Maven")
+            })
+            .map(|l| l.trim().to_string())
+            .collect();
+    }
+    let start = hints.len().saturating_sub(max_lines);
+    hints.drain(start..).collect()
 }
 
 /// Detect a TCP port bind conflict (`Port 8080 was already in use`, `BindException`,
