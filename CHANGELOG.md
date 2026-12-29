@@ -4,6 +4,43 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-29
+
+### Added
+
+- **YML & Spring Profile config switcher and direct launch (`p`, `--yml`, `--profile`).**
+  Press `p` on any project or running service in the TUI to open the **YML /
+  Profile Config Picker**, automatically discovering standard profile files
+  (`application-<profile>.{yml,yaml,properties}`, `bootstrap-<profile>.*`),
+  multi-document `on-profile` rules, `<springProfile>` tags, and custom or
+  subdirectory YAML files (e.g. `config/local.yml`,
+  `src/main/resources/<env>/application.yml`, `application_*.yml`) while
+  ignoring non-Spring files (`docker-compose*`, `swagger*`, `mapper/`, etc.).
+  Inside the picker, press `Enter` to select (preserving existing port/VM
+  overrides), `R` to switch and launch/restart immediately, `f` to switch and
+  fast-launch without compiling, `B` to switch and force-rebuild, or `o` to
+  open the Override modal (which also gained a `Config File` field). Active YML
+  selection and available config counts are surfaced in the header and `DETAIL`
+  pane, and `--launch` / `--scan-only` now support `--yml` / `--config-file`
+  and `--profile`.
+- **No-build fast launch mode (`f` / `--no-build` / `build_on_launch`).**
+  Press `f` for a one-off fast launch that skips Maven reactor pre-build and
+  source compilation (`-Dmaven.main.skip=true -Dmaven.test.skip=true` for
+  Maven; `-x compileJava ...` for Gradle, while still processing resources),
+  or pass `--no-build` / set `build_on_launch = false` to make it the default.
+  Automatically falls back to building when compiled classes are missing, and
+  `B` always forces a full rebuild.
+
+### Fixed
+
+- **Profile & config-location override precedence.** Switching YML/profile now
+  strips conflicting `--spring.profiles.active`, `-Dspring.profiles.active`,
+  `-Dspring-boot.run.profiles`, and `--spring.config.(additional-)location`
+  flags inherited from IDEA run configurations or global `extra_args`, and
+  quotes `--spring.config.additional-location=file:<path>` safely when paths
+  contain spaces. Indentation-aware YAML parsing also prevents unrelated keys
+  like `hikari.active: true` from being misdetected as Spring profiles.
+
 ## [0.4.2] - 2026-12-28
 
 ### Fixed
