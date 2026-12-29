@@ -193,6 +193,104 @@ pub(crate) fn parse_pom_modules(raw: &str) -> Vec<PomModule> {
     top_modules
 }
 
+/// Extract all `<project><profiles><profile><id>` values from a `pom.xml`.
+pub(crate) fn parse_pom_profile_ids(raw: &str) -> Vec<String> {
+    let clean = strip_xml_comments(raw);
+    let mut reader = Reader::from_str(&clean);
+    reader.config_mut().trim_text(true);
+
+    let mut stack: Vec<String> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    let mut text_buf = String::new();
+    let mut capture = false;
+
+    while let Ok(ev) = reader.read_event() {
+        match ev {
+            Event::Start(e) => {
+                stack.push(e.name().as_ref().to_string());
+                let path_slice: Vec<&str> = stack.iter().map(String::as_str).collect();
+                if path_slice.as_slice() == ["project", "profiles", "profile", "id"] {
+                    text_buf.clear();
+                    capture = true;
+                }
+            }
+            Event::Text(t) if capture => text_buf.push_str(t.as_ref()),
+            Event::CData(c) if capture => text_buf.push_str(c.as_ref()),
+            Event::End(_) => {
+                let path_slice: Vec<&str> = stack.iter().map(String::as_str).collect();
+                if path_slice.as_slice() == ["project", "profiles", "profile", "id"] {
+                    let v = text_buf.trim();
+                    if !v.is_empty() && !ids.iter().any(|x| x.eq_ignore_ascii_case(v)) {
+                        ids.push(v.to_string());
+                    }
+                    capture = false;
+                }
+                stack.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    ids
+}
+
+/// Match comma-separated Spring profile names against Maven `<profile><id>` entries
+/// declared in `module_dir/pom.xml` or its enclosing parent/reactor POMs.
+/// Returns the matched Maven profile IDs (in exact POM casing), empty if none match.
+pub(crate) fn matching_maven_profiles(
+    module_dir: &Path,
+    reactor_root: Option<&Path>,
+    spring_profiles: &str,
+) -> Vec<String> {
+    let wanted: Vec<&str> = spring_profiles
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let home = dirs::home_dir().unwrap_or_default();
+    let stop_key = reactor_root.map(normalize_path_key);
+    let mut declared: Vec<String> = Vec::new();
+    let mut cur = Some(module_dir);
+    for _ in 0..=6 {
+        let Some(dir) = cur else { break };
+        if (!home.as_os_str().is_empty() && dir == home.as_path()) || dir.parent().is_none() {
+            break;
+        }
+        let pom = dir.join("pom.xml");
+        if pom.is_file()
+            && let Ok(raw) = fs::read_to_string(&pom)
+        {
+            for id in parse_pom_profile_ids(&raw) {
+                if !declared.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
+                    declared.push(id);
+                }
+            }
+        }
+        if let Some(ref sk) = stop_key
+            && normalize_path_key(dir) == *sk
+        {
+            break;
+        }
+        if stop_key.is_none() && dir.join(".git").exists() {
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    let mut matched = Vec::new();
+    for w in wanted {
+        if let Some(id) = declared.iter().find(|d| d.eq_ignore_ascii_case(w))
+            && !matched.iter().any(|m: &String| m.eq_ignore_ascii_case(id))
+        {
+            matched.push(id.clone());
+        }
+    }
+    matched
+}
+
 fn normalize_path_key(p: &Path) -> String {
     if let Ok(canon) = fs::canonicalize(p) {
         let s = canon.to_string_lossy();

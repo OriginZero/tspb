@@ -5406,3 +5406,198 @@ fn cli_resolve_yml_override_matches_discovered_and_custom_paths() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn jeecg_style_maven_profiles_activate_dash_p_in_prebuild_and_run_plus_jvm_sysprop() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("tspb-jeecg-prof-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("jeecgboot-server");
+    let sys_parent = repo.join("jeecg-module-system");
+    let start_mod = sys_parent.join("jeecg-system-start");
+    fs::create_dir_all(&start_mod).unwrap();
+
+    fs::write(
+        repo.join("pom.xml"),
+        r#"<project>
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>org.jeecgframework.boot</groupId>
+            <artifactId>jeecg-boot-parent</artifactId>
+            <packaging>pom</packaging>
+            <modules>
+                <module>jeecg-module-system</module>
+            </modules>
+            <profiles>
+                <profile>
+                    <id>dev</id>
+                    <activation><activeByDefault>true</activeByDefault></activation>
+                    <properties><profile.name>dev</profile.name></properties>
+                </profile>
+                <profile>
+                    <id>prod</id>
+                    <properties><profile.name>prod</profile.name></properties>
+                </profile>
+                <profile>
+                    <id>SpringCloud</id>
+                    <activation><activeByDefault>true</activeByDefault></activation>
+                </profile>
+            </profiles>
+        </project>"#,
+    )
+    .unwrap();
+    fs::write(
+        sys_parent.join("pom.xml"),
+        r#"<project>
+            <modelVersion>4.0.0</modelVersion>
+            <artifactId>jeecg-module-system</artifactId>
+            <packaging>pom</packaging>
+            <modules>
+                <module>jeecg-system-start</module>
+            </modules>
+        </project>"#,
+    )
+    .unwrap();
+    fs::write(
+        start_mod.join("pom.xml"),
+        r#"<project>
+            <modelVersion>4.0.0</modelVersion>
+            <artifactId>jeecg-system-start</artifactId>
+        </project>"#,
+    )
+    .unwrap();
+
+    // Fake Maven binary logging stage args so we verify both pre-build and spring-boot:run.
+    let bin_dir = tmp.join("fake-mvn/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake_mvn = {
+        #[cfg(windows)]
+        {
+            let p = bin_dir.join("mvn.cmd");
+            fs::write(&p, "@echo off\r\necho MVN_CALL=%*\r\n").unwrap();
+            p
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join("mvn");
+            fs::write(&p, "#!/bin/sh\necho \"MVN_CALL=$*\"\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        }
+    };
+
+    let project = Project {
+        name: "jeecg-system-start".into(),
+        path: start_mod.clone(),
+        build: BuildTool::Maven,
+        has_wrapper: false,
+        main_class: Some("org.jeecg.JeecgSystemApplication".into()),
+        java_version: Some(17),
+        idea_jdk_name: None,
+        launch_configs: vec![launch_config("spring-boot:run", "auto")],
+        origin: Origin::Project,
+    };
+    let jdk = Jdk {
+        name: "graalvm-17".into(),
+        home: tmp.clone(),
+        version: "17.0.12".into(),
+        java: tmp.join("java"),
+        origin: Origin::Env,
+    };
+    let maven = Maven {
+        name: "Fake Maven".into(),
+        home: tmp.join("fake-mvn"),
+        version: "3.9.6".into(),
+        executable: fake_mvn,
+        origin: Origin::Env,
+        wrapper: false,
+    };
+    let cfg = launch_config("spring-boot:run", "auto");
+    let app_cfg = Config::default();
+
+    // 1. Profile matching pom.xml (`prod`): passes `-P prod` in BOTH pre-build and run,
+    //    plus `-Dspring-boot.run.profiles=prod` AND `-Dspring.profiles.active=prod` in jvmArguments.
+    let mut runner = Runner::new(500);
+    let run_with_profile = |runner: &mut Runner, prof: &str| -> Vec<String> {
+        let ov = LaunchOverride {
+            profiles: prof.into(),
+            ..Default::default()
+        };
+        let id = runner
+            .launch_with_options(
+                &project,
+                &cfg,
+                &jdk,
+                Some(&maven),
+                &app_cfg,
+                crate::runner::LaunchOptions {
+                    override_cfg: Some(&ov),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            runner.poll();
+            if runner
+                .managed
+                .get(&id)
+                .is_some_and(|m| matches!(m.state, RunState::Exited | RunState::Failed))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        runner.logs_for(&id)
+    };
+
+    let dev_logs = run_with_profile(&mut runner, "dev");
+    assert!(
+        dev_logs
+            .iter()
+            .any(|l| l.contains("MVN_CALL=") && l.contains("install") && l.contains("-P dev")),
+        "stage 1 pre-build must pass -P dev: {dev_logs:#?}"
+    );
+    assert!(
+        dev_logs.iter().any(|l| l.contains("MVN_CALL=")
+            && l.contains("spring-boot:run")
+            && l.contains("-P dev")
+            && l.contains("-Dspring-boot.run.profiles=dev")
+            && l.contains("-Dspring.profiles.active=dev")),
+        "stage 2 run must pass -P dev, -Dspring-boot.run.profiles=dev, and JVM -Dspring.profiles.active=dev: {dev_logs:#?}"
+    );
+
+    // 2. Switching from `dev` to `prod` MUST invalidate the reactor stamp and re-run pre-build with `-P prod`.
+    let prod_logs = run_with_profile(&mut runner, "prod");
+    assert!(
+        prod_logs
+            .iter()
+            .any(|l| l.contains("MVN_CALL=") && l.contains("install") && l.contains("-P prod")),
+        "switching dev -> prod must re-run pre-build with -P prod: {prod_logs:#?}"
+    );
+    assert!(
+        prod_logs.iter().any(|l| l.contains("MVN_CALL=")
+            && l.contains("spring-boot:run")
+            && l.contains("-P prod")
+            && l.contains("-Dspring-boot.run.profiles=prod")
+            && l.contains("-Dspring.profiles.active=prod")),
+        "stage 2 run must pass -P prod and JVM -Dspring.profiles.active=prod: {prod_logs:#?}"
+    );
+
+    // 3. Spring-only profile NOT declared in pom.xml (`local`) must NOT emit `-P local`,
+    //    while still passing `-Dspring-boot.run.profiles=local` and JVM `-Dspring.profiles.active=local`.
+    let local_logs = run_with_profile(&mut runner, "local");
+    assert!(
+        !local_logs.iter().any(|l| l.contains("-P local")),
+        "undeclared Maven profile must not pass -P local: {local_logs:#?}"
+    );
+    assert!(
+        local_logs.iter().any(|l| l.contains("MVN_CALL=")
+            && l.contains("spring-boot:run")
+            && l.contains("-Dspring-boot.run.profiles=local")
+            && l.contains("-Dspring.profiles.active=local")),
+        "undeclared Maven profile must still pass Spring & JVM profile args: {local_logs:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

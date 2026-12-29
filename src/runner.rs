@@ -3,7 +3,8 @@ use crate::model::{
     BuildTool, Jdk, LaunchConfig, LaunchOverride, Maven, Project, RunState, RunningApp,
 };
 use crate::scan::project::{
-    MavenReactor, ReactorSnapshot, find_maven_reactor, reactor_source_snapshot,
+    MavenReactor, ReactorSnapshot, find_maven_reactor, matching_maven_profiles,
+    reactor_source_snapshot,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,7 @@ struct ReactorStampKey {
     module_rel: String,
     jdk_home: PathBuf,
     maven_home: Option<PathBuf>,
+    maven_profiles: Vec<String>,
     extra_args: Vec<String>,
 }
 
@@ -232,6 +234,21 @@ impl Runner {
         let reactor = (project.build == BuildTool::Maven && app_cfg.build_reactor_deps)
             .then(|| find_maven_reactor(&cwd))
             .flatten();
+        let active_profiles_str = effective_opts
+            .override_cfg
+            .map(|o| o.profiles.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.active_profiles.trim());
+        let maven_profiles = if project.build == BuildTool::Maven && !active_profiles_str.is_empty()
+        {
+            matching_maven_profiles(
+                &cwd,
+                reactor.as_ref().map(|r| r.root.as_path()),
+                active_profiles_str,
+            )
+        } else {
+            Vec::new()
+        };
 
         let logs: LogBuf = Arc::new(Mutex::new(VecDeque::with_capacity(self.capacity.min(4096))));
         let started_flag = Arc::new(AtomicBool::new(false));
@@ -249,6 +266,7 @@ impl Runner {
             module_rel: r.module_rel.clone(),
             jdk_home: jdk.home.clone(),
             maven_home: maven_home.clone(),
+            maven_profiles: maven_profiles.clone(),
             extra_args: app_cfg.extra_args.clone(),
         });
         if !effective_skip_build
@@ -278,8 +296,13 @@ impl Runner {
             && !skip_reactor
         {
             let build_started_at = SystemTime::now();
-            let (build_program, build_args) =
-                build_reactor_invocation(reactor, &run_program, maven, app_cfg);
+            let (build_program, build_args) = build_reactor_invocation_with_profiles(
+                reactor,
+                &run_program,
+                maven,
+                app_cfg,
+                &maven_profiles,
+            );
             if maven.is_none() && run_program.components().count() == 1 {
                 run_program = build_program.clone();
             }
@@ -803,6 +826,25 @@ pub(crate) fn build_invocation_with_options(
     {
         vm_tokens.push(o.vm_options.trim().to_string());
     }
+    // Mirror IntelliJ IDEA's active profile / config location injection via JVM
+    // system properties as well, so Spring Cloud `bootstrap.yml`, Nacos, Logback,
+    // and main classes that omit forwarding `args` all receive the switched config.
+    if !profiles.is_empty() {
+        let joined_vm = vm_tokens.join(" ").to_lowercase();
+        if !joined_vm.contains("-dspring.profiles.active=") {
+            vm_tokens.push(format!("-Dspring.profiles.active={profiles}"));
+        }
+    }
+    if let Some(cfg_path) = ov_config_file {
+        let joined_vm = vm_tokens.join(" ").to_lowercase();
+        if !joined_vm.contains("-dspring.config.additional-location=") {
+            vm_tokens.push(format_spring_config_arg(
+                "-Dspring.config.additional-location",
+                cfg_path,
+                &project.path,
+            ));
+        }
+    }
     if opts.eco_mode || app_cfg.eco_mode {
         let joined_vm = vm_tokens.join(" ");
         if !joined_vm.contains("-Xmx") && !joined_vm.contains("MaxRAMPercentage") {
@@ -841,7 +883,11 @@ pub(crate) fn build_invocation_with_options(
     }
     if let Some(o) = ov {
         if let Some(cfg_path) = o.config_file.as_deref() {
-            arg_tokens.push(format_spring_config_arg(cfg_path, &project.path));
+            arg_tokens.push(format_spring_config_arg(
+                "--spring.config.additional-location",
+                cfg_path,
+                &project.path,
+            ));
         }
         if let Some(port) = o.port {
             arg_tokens.push(format!("--server.port={port}"));
@@ -854,10 +900,34 @@ pub(crate) fn build_invocation_with_options(
 
     let mut args: Vec<String> = Vec::new();
     let mut gradle_jvm_opts = None;
+    let mut merged_maven_profiles: Vec<String> = Vec::new();
 
     match project.build {
         BuildTool::Maven => {
             args.push("spring-boot:run".into());
+            if !profiles.is_empty() {
+                let reactor_info = find_maven_reactor(&project.path);
+                let matched = matching_maven_profiles(
+                    &project.path,
+                    reactor_info.as_ref().map(|r| r.root.as_path()),
+                    profiles,
+                );
+                if !matched.is_empty() {
+                    for p in matched {
+                        push_profiles(&mut merged_maven_profiles, &p);
+                    }
+                    if let Some(ref r) = reactor_info {
+                        for (pid, _) in &r.required_profiles {
+                            let already = merged_maven_profiles
+                                .iter()
+                                .any(|p| p.trim_start_matches(['!', '-']) == pid);
+                            if !already {
+                                merged_maven_profiles.push(pid.clone());
+                            }
+                        }
+                    }
+                }
+            }
             if opts.skip_build && !opts.force_build {
                 for flag in ["-Dmaven.main.skip=true", "-Dmaven.test.skip=true"] {
                     let key = flag.split('=').next().unwrap_or(flag);
@@ -916,13 +986,32 @@ pub(crate) fn build_invocation_with_options(
             }
         }
     }
-    for extra in &app_cfg.extra_args {
+    let mut i = 0;
+    while i < app_cfg.extra_args.len() {
+        let extra = &app_cfg.extra_args[i];
         let lower = extra.to_lowercase();
+        if project.build == BuildTool::Maven && !merged_maven_profiles.is_empty() {
+            if matches!(extra.as_str(), "-P" | "--activate-profiles") {
+                if let Some(next) = app_cfg.extra_args.get(i + 1) {
+                    push_profiles(&mut merged_maven_profiles, next);
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(p) = extra
+                .strip_prefix("--activate-profiles=")
+                .or_else(|| extra.strip_prefix("-P").filter(|s| !s.is_empty()))
+            {
+                push_profiles(&mut merged_maven_profiles, p);
+                i += 1;
+                continue;
+            }
+        }
         if ov_profiles.is_some()
             && (lower.starts_with("-dspring-boot.run.profiles=")
                 || lower.starts_with("--spring.profiles.active=")
                 || lower.starts_with("-dspring.profiles.active="))
         {
+            i += 1;
             continue;
         }
         if ov_config_file.is_some()
@@ -931,9 +1020,15 @@ pub(crate) fn build_invocation_with_options(
                 || lower.starts_with("-dspring.config.additional-location=")
                 || lower.starts_with("-dspring.config.location="))
         {
+            i += 1;
             continue;
         }
         args.push(extra.clone());
+        i += 1;
+    }
+    if project.build == BuildTool::Maven && !merged_maven_profiles.is_empty() {
+        args.push("-P".into());
+        args.push(merged_maven_profiles.join(","));
     }
     BuiltInvocation {
         program,
@@ -942,14 +1037,14 @@ pub(crate) fn build_invocation_with_options(
     }
 }
 
-fn format_spring_config_arg(config_file: &Path, project_dir: &Path) -> String {
+fn format_spring_config_arg(flag_name: &str, config_file: &Path, project_dir: &Path) -> String {
     let resolved = if config_file.is_relative() {
         project_dir.join(config_file)
     } else {
         config_file.to_path_buf()
     };
     let normalized = resolved.to_string_lossy().replace('\\', "/");
-    let flag = format!("--spring.config.additional-location=file:{normalized}");
+    let flag = format!("{flag_name}=file:{normalized}");
     if flag.chars().any(char::is_whitespace) {
         format!("\"{}\"", flag.replace('"', "\\\""))
     } else {
@@ -1455,6 +1550,16 @@ pub(crate) fn build_reactor_invocation(
     maven: Option<&Maven>,
     app_cfg: &AppConfig,
 ) -> (PathBuf, Vec<String>) {
+    build_reactor_invocation_with_profiles(reactor, run_program, maven, app_cfg, &[])
+}
+
+pub(crate) fn build_reactor_invocation_with_profiles(
+    reactor: &MavenReactor,
+    run_program: &Path,
+    maven: Option<&Maven>,
+    app_cfg: &AppConfig,
+    maven_profiles: &[String],
+) -> (PathBuf, Vec<String>) {
     let program = if maven.is_none() && run_program.components().count() == 1 {
         let wrapper = if cfg!(windows) {
             reactor.root.join("mvnw.cmd")
@@ -1481,6 +1586,9 @@ pub(crate) fn build_reactor_invocation(
 
     // Forward safe Maven build flags from extra_args (settings, offline, local repo, profiles).
     let mut explicit_profiles: Vec<String> = Vec::new();
+    for p in maven_profiles {
+        push_profiles(&mut explicit_profiles, p);
+    }
     let extra = &app_cfg.extra_args;
     let mut i = 0;
     while i < extra.len() {

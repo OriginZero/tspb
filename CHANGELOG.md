@@ -4,6 +4,25 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-29
+
+### Fixed
+
+- **Activate matching Maven `-P` profiles and JVM system properties when switching YML/profiles.**
+  When a switched Spring profile matches a `<profile><id>` declared in the
+  module or enclosing parent/reactor `pom.xml` (such as JeecgBoot's
+  `dev`/`test`/`prod` resource-filtering profiles), `tspb` now passes
+  `-P <profile>` (preserving required reactor profiles like `SpringCloud`) to
+  both Stage 1 (`[pre-build]` `mvn install`) and Stage 2 (`spring-boot:run`),
+  and includes `maven_profiles` in `ReactorStampKey` so switching profiles
+  always re-filters resources. Stage 2 also injects
+  `-Dspring.profiles.active=<profile>` (and
+  `-Dspring.config.additional-location=file:<path>` for custom YML files) into
+  JVM arguments alongside `-Dspring-boot.run.profiles` /
+  `-Dspring-boot.run.arguments`, matching IntelliJ IDEA's behavior for
+  `bootstrap.yml`, Nacos, Logback, and main classes that omit forwarding
+  `args`.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
