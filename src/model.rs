@@ -260,6 +260,24 @@ pub enum RowKind {
     },
 }
 
+/// In-flight asynchronous lifecycle operation on a service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingOp {
+    Launching,
+    Stopping,
+    Restarting,
+}
+
+impl PendingOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Launching => "LAUNCH",
+            Self::Stopping => "STOP..",
+            Self::Restarting => "RSTRT",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Row {
     pub kind: RowKind,
@@ -267,6 +285,7 @@ pub struct Row {
     pub origin: Origin,
     pub state: RunState,
     pub building: bool,
+    pub pending_op: Option<PendingOp>,
     pub profile: String,
     pub profile_overridden: bool,
     pub ports: Vec<u16>,

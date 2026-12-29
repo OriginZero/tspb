@@ -1,7 +1,7 @@
 use crate::config::{BuildMode, Config};
 use crate::event::Action;
 use crate::model::*;
-use crate::runner::{LaunchOptions, Runner, SessionRecord};
+use crate::runner::{LaunchOptions, Managed, Runner, SessionRecord, StopHandle};
 use crate::scan;
 use anyhow::Result;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -237,6 +237,36 @@ pub struct ActiveLogSnapshot {
 
 pub type LogFileCache = RefCell<HashMap<(Option<usize>, Option<u32>), (Instant, Option<PathBuf>)>>;
 
+enum LifecycleEvent {
+    Launched {
+        project_path: PathBuf,
+        project_name: String,
+        jdk_name: String,
+        jdk_version: String,
+        yml_tag: String,
+        eco_mode: bool,
+        force_build: bool,
+        skip_build: bool,
+        result: Result<Box<Managed>>,
+    },
+    Stopped {
+        project_path: Option<PathBuf>,
+        pid: u32,
+        label: String,
+        was_dead: bool,
+        result: Result<()>,
+    },
+    BatchStopped {
+        project_paths: Vec<PathBuf>,
+        pids: Vec<u32>,
+        stopped: usize,
+    },
+    PortConflictFound {
+        conflict: Option<PortConflict>,
+        port: u16,
+    },
+}
+
 pub struct App {
     pub cfg: Config,
     pub inv: Inventory,
@@ -263,6 +293,15 @@ pub struct App {
     pub detached_sessions: Vec<SessionRecord>,
     pub port_conflict: Option<PortConflict>,
     pub confirm_batch_pids: Vec<u32>,
+    /// Per-project in-flight asynchronous lifecycle operations (Launch / Stop / Restart).
+    pub busy_projects: HashMap<PathBuf, PendingOp>,
+    /// External / managed PIDs currently being terminated in the background.
+    pub busy_pids: HashSet<u32>,
+    /// Per-project cooldown timestamps to debounce rapid double-taps (e.g. `r r`).
+    pub lifecycle_cooldowns: HashMap<PathBuf, Instant>,
+    /// Minimum interval between repeated lifecycle triggers on the same service.
+    pub debounce_window: Duration,
+    last_rescan_at: Option<Instant>,
     pub selected_log_id: Option<String>,
     pub selected_log_pid: Option<u32>,
     pub file_logs: HashMap<String, FileLogState>,
@@ -298,6 +337,8 @@ pub struct App {
     pub last_proc_refresh: Instant,
     proc_scan_rx: Option<std::sync::mpsc::Receiver<Vec<RunningApp>>>,
     rescan_rx: Option<std::sync::mpsc::Receiver<Result<Inventory>>>,
+    lifecycle_tx: std::sync::mpsc::Sender<LifecycleEvent>,
+    lifecycle_rx: std::sync::mpsc::Receiver<LifecycleEvent>,
 }
 
 impl App {
@@ -334,6 +375,7 @@ impl App {
     pub fn with_inventory(mut cfg: Config, inv: Inventory) -> Self {
         cfg.normalize();
         let eco_mode = cfg.eco_mode;
+        let (lifecycle_tx, lifecycle_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             runner: Runner::new(cfg.log_capacity),
             inv,
@@ -359,6 +401,11 @@ impl App {
             detached_sessions: Vec::new(),
             port_conflict: None,
             confirm_batch_pids: Vec::new(),
+            busy_projects: HashMap::new(),
+            busy_pids: HashSet::new(),
+            lifecycle_cooldowns: HashMap::new(),
+            debounce_window: Duration::from_millis(800),
+            last_rescan_at: None,
             selected_log_id: None,
             selected_log_pid: None,
             file_logs: HashMap::new(),
@@ -386,6 +433,8 @@ impl App {
             last_proc_refresh: Instant::now(),
             proc_scan_rx: None,
             rescan_rx: None,
+            lifecycle_tx,
+            lifecycle_rx,
             cfg,
         };
         app.pick_default_tools();
@@ -403,6 +452,10 @@ impl App {
 
     pub fn is_rescanning(&self) -> bool {
         self.rescan_rx.is_some()
+    }
+
+    pub fn has_pending_ops(&self) -> bool {
+        !self.busy_projects.is_empty() || !self.busy_pids.is_empty()
     }
 
     pub fn total_running_memory_mb(&self) -> u64 {
@@ -629,6 +682,8 @@ impl App {
             let label = pi
                 .map(|i| self.inv.projects[i].name.clone())
                 .unwrap_or_else(|| m.label.clone());
+            let pending_op =
+                pi.and_then(|i| self.busy_projects.get(&self.inv.projects[i].path).copied());
             live_rows.push(Row {
                 kind: RowKind::App {
                     project: pi,
@@ -638,6 +693,7 @@ impl App {
                 origin: Origin::Idea,
                 state: m.state,
                 building: m.is_building(),
+                pending_op,
                 profile,
                 profile_overridden,
                 ports,
@@ -668,6 +724,11 @@ impl App {
             let label = pi
                 .map(|i| self.inv.projects[i].name.clone())
                 .unwrap_or_else(|| a.name.clone());
+            let pending_op = if self.busy_pids.contains(&a.pid) {
+                Some(PendingOp::Stopping)
+            } else {
+                pi.and_then(|i| self.busy_projects.get(&self.inv.projects[i].path).copied())
+            };
             live_rows.push(Row {
                 kind: RowKind::App {
                     project: pi,
@@ -677,6 +738,7 @@ impl App {
                 origin: Origin::System,
                 state: RunState::Running,
                 building: false,
+                pending_op,
                 profile,
                 profile_overridden,
                 ports: a.ports.clone(),
@@ -692,7 +754,7 @@ impl App {
             });
         }
 
-        // 3. Idle projects (not currently running or holding a failed managed entry).
+        // 3. Projects not currently in managed/running (busy ones stay pinned in live_rows!).
         for (i, p) in self.inv.projects.iter().enumerate() {
             if represented_projects.contains(&i) {
                 continue;
@@ -704,15 +766,21 @@ impl App {
                 .config_of(i)
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| "spring-boot:run".into());
-            idle_rows.push(Row {
+            let pending_op = self.busy_projects.get(&p.path).copied();
+            let row = Row {
                 kind: RowKind::App {
                     project: Some(i),
                     pid: None,
                 },
                 label: p.name.clone(),
                 origin: p.origin,
-                state: RunState::Idle,
+                state: if pending_op.is_some() {
+                    RunState::Starting
+                } else {
+                    RunState::Idle
+                },
                 building: false,
+                pending_op,
                 profile,
                 profile_overridden,
                 ports,
@@ -721,7 +789,12 @@ impl App {
                 memory_mb: None,
                 managed: true,
                 detail: format!("{} · {}", p.build.label(), cfg_name),
-            });
+            };
+            if pending_op.is_some() {
+                live_rows.push(row);
+            } else {
+                idle_rows.push(row);
+            }
         }
 
         live_rows.extend(idle_rows);
@@ -733,10 +806,12 @@ impl App {
         let mut rows = self.build_all_service_rows();
         if self.view == View::Running {
             rows.retain(|r| {
-                matches!(
-                    r.state,
-                    RunState::Running | RunState::Starting | RunState::Failed
-                ) || matches!(r.kind, RowKind::App { pid: Some(_), .. })
+                r.pending_op.is_some()
+                    || matches!(
+                        r.state,
+                        RunState::Running | RunState::Starting | RunState::Failed
+                    )
+                    || matches!(r.kind, RowKind::App { pid: Some(_), .. })
             });
         }
         let needle = self.filter.trim().to_lowercase();
@@ -1671,16 +1746,8 @@ impl App {
             self.message = "profile saved · external process must be stopped first (s)".into();
             return;
         }
-        let path = self.inv.projects[pi].path.clone();
-        if let Some(m) = self.runner.find_by_project(&path)
-            && matches!(m.state, RunState::Starting | RunState::Running)
-        {
-            let id = m.id.clone();
-            let _ = self.stop_managed(&id);
-        }
-        if let Err(e) = self.launch_project(pi) {
-            self.message = format!("launch failed: {e:#}");
-        }
+        let mode = self.cfg.effective_build_mode();
+        self.request_launch_async(pi, mode == BuildMode::Always, mode == BuildMode::Skip, true);
     }
 
     fn handle_profile_picker(&mut self, action: Action) {
@@ -2115,71 +2182,47 @@ impl App {
         }
         if prev_mode == Mode::ConfirmKillPort {
             if let Some(conflict) = self.port_conflict.take() {
-                let mut stopped_ok = true;
-                if let Some(m) = self.runner.find_by_pid(conflict.blocker_pid) {
-                    let id = m.id.clone();
-                    if let Err(e) = self.stop_managed(&id) {
-                        self.message = format!("failed to stop pid {}: {e}", conflict.blocker_pid);
-                        stopped_ok = false;
-                    }
-                } else if let Err(e) = Runner::stop_external(conflict.blocker_pid) {
-                    self.message = format!("failed to kill pid {}: {e}", conflict.blocker_pid);
-                    stopped_ok = false;
-                }
-                if stopped_ok {
-                    self.inv.running.retain(|a| a.pid != conflict.blocker_pid);
-                    std::thread::sleep(Duration::from_millis(150));
-                    let _ = self.launch_project(conflict.project_idx);
-                }
+                self.request_kill_port_and_relaunch_async(conflict);
             }
             return;
         }
         if prev_mode == Mode::ConfirmStop {
             if !self.confirm_batch_pids.is_empty() {
                 let pids = std::mem::take(&mut self.confirm_batch_pids);
-                let mut stopped = 0usize;
-                for pid in pids {
-                    if let Some(m) = self.runner.find_by_pid(pid) {
-                        let id = m.id.clone();
-                        if self.stop_managed(&id).is_ok() {
-                            stopped += 1;
-                        }
-                    } else if Runner::stop_external(pid).is_ok() {
-                        self.file_logs.retain(|_, s| s.pid != Some(pid));
-                        self.file_log_overlays.retain(|(_, p), _| *p != Some(pid));
-                        self.inv.running.retain(|a| a.pid != pid);
-                        stopped += 1;
-                    }
-                }
-                self.reset_log_stream();
-                self.rebuild_rows();
-                self.request_process_refresh();
-                self.message = format!("batch stopped {stopped} service(s)");
+                self.request_batch_stop_async(pids);
                 return;
             }
             if let Some(pid) = self.confirm_pid.take() {
                 if let Some(m) = self.runner.find_by_pid(pid) {
                     let id = m.id.clone();
-                    self.finish_stop_managed(&id, false);
+                    self.request_stop_managed_async(&id, false);
                 } else {
-                    match Runner::stop_external(pid) {
-                        Ok(()) => {
-                            self.reset_log_stream();
-                            self.file_logs.retain(|_, s| s.pid != Some(pid));
-                            self.file_log_overlays.retain(|(_, p), _| *p != Some(pid));
-                            self.inv.running.retain(|a| a.pid != pid);
-                            self.rebuild_rows();
-                            self.message = format!("sent stop to pid {pid}");
-                            self.request_process_refresh();
-                        }
-                        Err(e) => self.message = format!("stop failed: {e}"),
-                    }
+                    let proj_path = self
+                        .inv
+                        .running
+                        .iter()
+                        .find(|a| a.pid == pid)
+                        .and_then(|a| self.match_running_project(a))
+                        .map(|pi| self.inv.projects[pi].path.clone());
+                    self.request_stop_external_async(pid, proj_path);
                 }
             }
         } else {
+            // Stop all managed processes in parallel before leaving so exit stays fast.
+            let mut handles: Vec<(StopHandle, Option<u32>)> = Vec::new();
             for id in self.runner.managed.keys().cloned().collect::<Vec<_>>() {
-                let _ = self.stop_managed(&id);
+                let extra_pid = self.matched_java_pid_for_managed(&id);
+                if let Some(handle) = self.runner.take_for_stop(&id) {
+                    handles.push((handle, extra_pid));
+                }
             }
+            std::thread::scope(|s| {
+                for (handle, extra_pid) in handles {
+                    s.spawn(move || {
+                        let _ = Runner::execute_stop_handle(handle, extra_pid);
+                    });
+                }
+            });
             self.should_quit = true;
         }
     }
@@ -2601,6 +2644,10 @@ impl App {
         let Some(row) = self.current_row().cloned() else {
             return;
         };
+        if let Some(op) = row.pending_op {
+            self.message = format!("{} is currently {}…", row.label, op.label().to_lowercase());
+            return;
+        }
         let RowKind::App { project, pid } = row.kind;
         if !self.marked_projects.is_empty() {
             self.launch_marked_projects(false);
@@ -2618,14 +2665,13 @@ impl App {
         }
         match project {
             Some(pi) => {
-                // If previous failed/exited managed entry exists, clean it up before relaunching.
-                if let Some(p) = pid
-                    && let Some(m) = self.runner.find_by_pid(p)
-                {
-                    let id = m.id.clone();
-                    let _ = self.stop_managed(&id);
-                }
-                let _ = self.launch_project(pi);
+                let mode = self.cfg.effective_build_mode();
+                self.request_launch_async(
+                    pi,
+                    mode == BuildMode::Always,
+                    mode == BuildMode::Skip,
+                    false,
+                );
             }
             None => self.message = "no project associated with this external process".into(),
         }
@@ -2746,15 +2792,17 @@ impl App {
         }
     }
 
+    fn matched_java_pid_for_managed(&self, id: &str) -> Option<u32> {
+        let m = self.runner.managed.get(id)?;
+        self.inv
+            .running
+            .iter()
+            .find_map(|a| self.managed_matches_running(m, a).then_some(a.pid))
+    }
+
+    #[cfg(test)]
     pub fn stop_managed(&mut self, id: &str) -> Result<()> {
-        let matched_java_pid = if let Some(m) = self.runner.managed.get(id) {
-            self.inv
-                .running
-                .iter()
-                .find_map(|a| self.managed_matches_running(m, a).then_some(a.pid))
-        } else {
-            None
-        };
+        let matched_java_pid = self.matched_java_pid_for_managed(id);
         let res = self.runner.stop(id);
         if let Some(jpid) = matched_java_pid {
             let _ = Runner::stop_external(jpid);
@@ -2762,19 +2810,551 @@ impl App {
         res
     }
 
-    fn finish_stop_managed(&mut self, id: &str, was_dead: bool) {
-        match self.stop_managed(id) {
-            Ok(()) => {
-                self.reset_log_stream();
-                self.message = if was_dead {
-                    format!("dismissed {id}")
-                } else {
-                    format!("stopped {id}")
-                };
-                self.rebuild_rows();
-                self.request_process_refresh();
+    fn check_launch_guard(&self, project_path: &Path, project_name: &str) -> Option<String> {
+        if let Some(op) = self.busy_projects.get(project_path) {
+            return Some(format!(
+                "{project_name} is already {}…",
+                op.label().to_lowercase()
+            ));
+        }
+        if !self.debounce_window.is_zero()
+            && let Some(last) = self.lifecycle_cooldowns.get(project_path)
+            && last.elapsed() < self.debounce_window
+        {
+            return Some(format!(
+                "debounced: {project_name} was just triggered, please wait"
+            ));
+        }
+        None
+    }
+
+    /// Non-blocking launch / restart: detaches any existing process handle immediately,
+    /// marks the service busy, applies per-service debounce, and runs graceful stop +
+    /// reactor snapshot + subprocess spawn on a background worker thread.
+    fn request_launch_async(
+        &mut self,
+        pi: usize,
+        force_build: bool,
+        skip_build: bool,
+        stop_existing: bool,
+    ) -> bool {
+        let Some(project) = self.inv.projects.get(pi).cloned() else {
+            return false;
+        };
+        if let Some(reason) = self.check_launch_guard(&project.path, &project.name) {
+            self.message = reason;
+            return false;
+        }
+        if self.inv.jdks.is_empty() {
+            self.message =
+                "no JDK discovered · open Actions (x) to rescan or set preferred_jdk".into();
+            return false;
+        }
+        let Some(cfg) = self.config_of(pi).cloned() else {
+            self.message = format!("no launch configuration for {}", project.name);
+            return false;
+        };
+        let jdk = self.resolve_jdk(&project, &cfg);
+        let maven = self.inv.mavens.get(self.active_maven).cloned();
+        let override_cfg = self.overrides.get(&project.path).cloned();
+
+        let existing_id = self
+            .runner
+            .find_by_project(&project.path)
+            .map(|m| (m.id.clone(), m.state));
+        let mut stop_handle: Option<(StopHandle, Option<u32>)> = None;
+        let mut pending_op = PendingOp::Launching;
+        if let Some((id, state)) = existing_id {
+            let is_live = matches!(state, RunState::Starting | RunState::Running);
+            if is_live && !stop_existing {
+                self.message = format!("{} is already running · press r to restart", project.name);
+                return false;
             }
-            Err(e) => self.message = format!("stop failed: {e}"),
+            let extra_pid = self.matched_java_pid_for_managed(&id);
+            if let Some(handle) = self.runner.take_for_stop(&id) {
+                let old_pid = handle.pid();
+                self.inv.running.retain(|a| a.pid != old_pid);
+                if let Some(jpid) = extra_pid {
+                    self.inv.running.retain(|a| a.pid != jpid);
+                }
+                stop_handle = Some((handle, extra_pid));
+                if is_live {
+                    pending_op = PendingOp::Restarting;
+                }
+            }
+        }
+
+        if self
+            .port_conflict
+            .as_ref()
+            .is_some_and(|c| c.project_idx == pi)
+        {
+            self.port_conflict = None;
+        }
+
+        let job = self.runner.build_launch_job(
+            project.clone(),
+            cfg,
+            jdk.clone(),
+            maven,
+            self.cfg.clone(),
+            override_cfg.clone(),
+            self.eco_mode,
+            force_build,
+            skip_build,
+        );
+        let yml_tag = override_cfg
+            .as_ref()
+            .filter(|o| o.config_file.is_some() || !o.profiles.trim().is_empty())
+            .map(|o| format!(" [{}]", o.summary()))
+            .unwrap_or_default();
+        let eco_mode = self.eco_mode;
+
+        self.busy_projects.insert(project.path.clone(), pending_op);
+        self.lifecycle_cooldowns
+            .insert(project.path.clone(), Instant::now());
+        self.message = match pending_op {
+            PendingOp::Restarting => format!("restarting {}{}…", project.name, yml_tag),
+            _ => format!("launching {}{}…", project.name, yml_tag),
+        };
+        self.rebuild_rows();
+
+        let tx = self.lifecycle_tx.clone();
+        let dirty = self.runner.dirty_handle();
+        let project_path = project.path;
+        let project_name = project.name;
+        let jdk_name = jdk.name;
+        let jdk_version = jdk.version;
+        let _ = std::thread::Builder::new()
+            .name("tspb-lifecycle".into())
+            .spawn(move || {
+                if let Some((handle, extra_pid)) = stop_handle {
+                    let _ = Runner::execute_stop_handle(handle, extra_pid);
+                }
+                let result = Runner::execute_launch_job(job).map(Box::new);
+                let _ = tx.send(LifecycleEvent::Launched {
+                    project_path,
+                    project_name,
+                    jdk_name,
+                    jdk_version,
+                    yml_tag,
+                    eco_mode,
+                    force_build,
+                    skip_build,
+                    result,
+                });
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+            });
+        true
+    }
+
+    fn request_stop_managed_async(&mut self, id: &str, was_dead: bool) {
+        let Some(m) = self.runner.managed.get(id) else {
+            return;
+        };
+        let pid = m.pid;
+        let project_path = m.project_path.clone();
+        let label = m.label.clone();
+        if self.busy_pids.contains(&pid) || self.busy_projects.contains_key(&project_path) {
+            self.message = format!("{label} is already busy…");
+            return;
+        }
+        let extra_pid = self.matched_java_pid_for_managed(id);
+        let Some(handle) = self.runner.take_for_stop(id) else {
+            return;
+        };
+        self.inv.running.retain(|a| a.pid != pid);
+        if let Some(jpid) = extra_pid {
+            self.inv.running.retain(|a| a.pid != jpid);
+        }
+        self.reset_log_stream();
+        if was_dead {
+            // Exited/failed entries need no OS kill; just clean up async & update UI immediately.
+            let tx = self.lifecycle_tx.clone();
+            let dirty = self.runner.dirty_handle();
+            let _ = std::thread::Builder::new()
+                .name("tspb-dismiss".into())
+                .spawn(move || {
+                    let result = Runner::execute_stop_handle(handle, extra_pid);
+                    let _ = tx.send(LifecycleEvent::Stopped {
+                        project_path: Some(project_path),
+                        pid,
+                        label,
+                        was_dead: true,
+                        result,
+                    });
+                    dirty.store(true, std::sync::atomic::Ordering::Release);
+                });
+            self.message = format!("dismissed {id}");
+            self.rebuild_rows();
+            return;
+        }
+
+        self.busy_pids.insert(pid);
+        self.busy_projects
+            .insert(project_path.clone(), PendingOp::Stopping);
+        self.message = format!("stopping {label}…");
+        self.rebuild_rows();
+
+        let tx = self.lifecycle_tx.clone();
+        let dirty = self.runner.dirty_handle();
+        let _ = std::thread::Builder::new()
+            .name("tspb-stop".into())
+            .spawn(move || {
+                let result = Runner::execute_stop_handle(handle, extra_pid);
+                let _ = tx.send(LifecycleEvent::Stopped {
+                    project_path: Some(project_path),
+                    pid,
+                    label,
+                    was_dead: false,
+                    result,
+                });
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+            });
+    }
+
+    fn request_stop_external_async(&mut self, pid: u32, project_path: Option<PathBuf>) {
+        if self.busy_pids.contains(&pid) {
+            self.message = format!("pid {pid} is already stopping…");
+            return;
+        }
+        self.busy_pids.insert(pid);
+        if let Some(ref p) = project_path {
+            self.busy_projects.insert(p.clone(), PendingOp::Stopping);
+        }
+        self.message = format!("stopping pid {pid}…");
+        self.rebuild_rows();
+
+        let tx = self.lifecycle_tx.clone();
+        let dirty = self.runner.dirty_handle();
+        let _ = std::thread::Builder::new()
+            .name("tspb-stop-ext".into())
+            .spawn(move || {
+                let result = Runner::stop_external(pid);
+                let _ = tx.send(LifecycleEvent::Stopped {
+                    project_path,
+                    pid,
+                    label: format!("pid {pid}"),
+                    was_dead: false,
+                    result,
+                });
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+            });
+    }
+
+    fn request_batch_stop_async(&mut self, pids: Vec<u32>) {
+        let mut managed_handles: Vec<(StopHandle, Option<u32>)> = Vec::new();
+        let mut ext_pids: Vec<u32> = Vec::new();
+        let mut busy_paths: Vec<PathBuf> = Vec::new();
+        let mut all_pids: Vec<u32> = Vec::new();
+
+        for pid in pids {
+            if self.busy_pids.contains(&pid) {
+                continue;
+            }
+            self.busy_pids.insert(pid);
+            all_pids.push(pid);
+            if let Some(m) = self.runner.find_by_pid(pid) {
+                let id = m.id.clone();
+                let ppath = m.project_path.clone();
+                let extra_pid = self.matched_java_pid_for_managed(&id);
+                if let Some(handle) = self.runner.take_for_stop(&id) {
+                    self.inv.running.retain(|a| a.pid != pid);
+                    if let Some(jpid) = extra_pid {
+                        self.inv.running.retain(|a| a.pid != jpid);
+                    }
+                    self.busy_projects
+                        .insert(ppath.clone(), PendingOp::Stopping);
+                    busy_paths.push(ppath);
+                    managed_handles.push((handle, extra_pid));
+                }
+            } else {
+                if let Some(pi) = self
+                    .inv
+                    .running
+                    .iter()
+                    .find(|a| a.pid == pid)
+                    .and_then(|a| self.match_running_project(a))
+                {
+                    let ppath = self.inv.projects[pi].path.clone();
+                    self.busy_projects
+                        .insert(ppath.clone(), PendingOp::Stopping);
+                    busy_paths.push(ppath);
+                }
+                ext_pids.push(pid);
+            }
+        }
+        if all_pids.is_empty() {
+            return;
+        }
+        self.reset_log_stream();
+        self.message = format!("stopping {} service(s)…", all_pids.len());
+        self.rebuild_rows();
+
+        let tx = self.lifecycle_tx.clone();
+        let dirty = self.runner.dirty_handle();
+        let _ = std::thread::Builder::new()
+            .name("tspb-batch-stop".into())
+            .spawn(move || {
+                let stopped = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    for (handle, extra_pid) in managed_handles {
+                        let counter = &stopped;
+                        s.spawn(move || {
+                            if Runner::execute_stop_handle(handle, extra_pid).is_ok() {
+                                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        });
+                    }
+                    for pid in ext_pids {
+                        let counter = &stopped;
+                        s.spawn(move || {
+                            if Runner::stop_external(pid).is_ok() {
+                                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        });
+                    }
+                });
+                let _ = tx.send(LifecycleEvent::BatchStopped {
+                    project_paths: busy_paths,
+                    pids: all_pids,
+                    stopped: stopped.load(std::sync::atomic::Ordering::Relaxed),
+                });
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+            });
+    }
+
+    fn request_kill_port_and_relaunch_async(&mut self, conflict: PortConflict) {
+        let Some(project) = self.inv.projects.get(conflict.project_idx).cloned() else {
+            return;
+        };
+        if self.busy_projects.contains_key(&project.path) {
+            self.message = format!("{} already has an operation in progress…", project.name);
+            return;
+        }
+        if self.inv.jdks.is_empty() {
+            self.message = "no JDK discovered".into();
+            return;
+        }
+        let Some(cfg) = self.config_of(conflict.project_idx).cloned() else {
+            return;
+        };
+        let jdk = self.resolve_jdk(&project, &cfg);
+        let maven = self.inv.mavens.get(self.active_maven).cloned();
+        let override_cfg = self.overrides.get(&project.path).cloned();
+        let mode = self.cfg.effective_build_mode();
+        let force_build = mode == BuildMode::Always;
+        let skip_build = mode == BuildMode::Skip;
+
+        // Clean up the failed managed entry for the target project (if any).
+        if let Some(m) = self.runner.find_by_project(&project.path) {
+            let id = m.id.clone();
+            let _ = self.runner.take_for_stop(&id);
+        }
+        // Take blocker handle if blocker is managed by tspb.
+        let blocker_managed = self.runner.find_by_pid(conflict.blocker_pid).map(|m| {
+            let id = m.id.clone();
+            let extra = self.matched_java_pid_for_managed(&id);
+            (id, extra)
+        });
+        let blocker_handle = blocker_managed
+            .and_then(|(id, extra)| self.runner.take_for_stop(&id).map(|h| (h, extra)));
+
+        let job = self.runner.build_launch_job(
+            project.clone(),
+            cfg,
+            jdk.clone(),
+            maven,
+            self.cfg.clone(),
+            override_cfg.clone(),
+            self.eco_mode,
+            force_build,
+            skip_build,
+        );
+        let yml_tag = override_cfg
+            .as_ref()
+            .filter(|o| o.config_file.is_some() || !o.profiles.trim().is_empty())
+            .map(|o| format!(" [{}]", o.summary()))
+            .unwrap_or_default();
+        let eco_mode = self.eco_mode;
+
+        self.busy_projects
+            .insert(project.path.clone(), PendingOp::Restarting);
+        self.busy_pids.insert(conflict.blocker_pid);
+        self.lifecycle_cooldowns
+            .insert(project.path.clone(), Instant::now());
+        self.inv.running.retain(|a| a.pid != conflict.blocker_pid);
+        self.message = format!(
+            "killing pid {} on :{} & relaunching {}…",
+            conflict.blocker_pid, conflict.port, project.name
+        );
+        self.rebuild_rows();
+
+        let tx = self.lifecycle_tx.clone();
+        let dirty = self.runner.dirty_handle();
+        let blocker_pid = conflict.blocker_pid;
+        let _ = std::thread::Builder::new()
+            .name("tspb-port-fix".into())
+            .spawn(move || {
+                let kill_res = if let Some((handle, extra)) = blocker_handle {
+                    Runner::execute_stop_handle(handle, extra)
+                } else {
+                    Runner::stop_external(blocker_pid)
+                };
+                let result = match kill_res {
+                    Ok(()) => {
+                        std::thread::sleep(Duration::from_millis(150));
+                        Runner::execute_launch_job(job).map(Box::new)
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = tx.send(LifecycleEvent::Stopped {
+                    project_path: None,
+                    pid: blocker_pid,
+                    label: format!("pid {blocker_pid}"),
+                    was_dead: true,
+                    result: Ok(()),
+                });
+                let _ = tx.send(LifecycleEvent::Launched {
+                    project_path: project.path,
+                    project_name: project.name,
+                    jdk_name: jdk.name,
+                    jdk_version: jdk.version,
+                    yml_tag,
+                    eco_mode,
+                    force_build,
+                    skip_build,
+                    result,
+                });
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+            });
+    }
+
+    fn poll_lifecycle(&mut self) {
+        let mut changed = false;
+        while let Ok(ev) = self.lifecycle_rx.try_recv() {
+            changed = true;
+            match ev {
+                LifecycleEvent::Launched {
+                    project_path,
+                    project_name,
+                    jdk_name,
+                    jdk_version,
+                    yml_tag,
+                    eco_mode,
+                    force_build,
+                    skip_build,
+                    result,
+                } => {
+                    self.busy_projects.remove(&project_path);
+                    match result {
+                        Ok(managed) => {
+                            self.lifecycle_cooldowns
+                                .insert(project_path, Instant::now());
+                            let managed = *managed;
+                            let is_building = managed.is_building();
+                            let pid = managed.pid;
+                            let id = self.runner.insert_managed(managed);
+                            self.selected_log_id = Some(id.clone());
+                            self.selected_log_pid = Some(pid);
+                            self.shown_log_id = Some(id);
+                            self.shown_log_pid = Some(pid);
+                            self.log_follow = true;
+                            self.rebuild_rows();
+                            if let Some(pos) = self.rows.iter().position(
+                                |r| matches!(r.kind, RowKind::App { pid: Some(p), .. } if p == pid),
+                            ) {
+                                self.selected = pos;
+                            }
+                            self.sync_log_view();
+                            let eco_tag = if eco_mode { " [ECO]" } else { "" };
+                            let build_tag = if skip_build && !force_build && !is_building {
+                                " [FAST]"
+                            } else {
+                                ""
+                            };
+                            self.message = if is_building {
+                                format!(
+                                    "building {project_name}{yml_tag}{eco_tag} with {jdk_name} ({jdk_version}) · live log below"
+                                )
+                            } else {
+                                format!(
+                                    "launched {project_name}{yml_tag}{eco_tag}{build_tag} with {jdk_name} ({jdk_version}) · Tab focuses log"
+                                )
+                            };
+                            self.request_process_refresh();
+                        }
+                        Err(e) => {
+                            self.message = format!("launch failed: {e:#}");
+                            self.rebuild_rows();
+                        }
+                    }
+                }
+                LifecycleEvent::Stopped {
+                    project_path,
+                    pid,
+                    label,
+                    was_dead,
+                    result,
+                } => {
+                    self.busy_pids.remove(&pid);
+                    if let Some(ref p) = project_path
+                        && self.busy_projects.get(p) == Some(&PendingOp::Stopping)
+                    {
+                        self.busy_projects.remove(p);
+                    }
+                    self.file_logs.retain(|_, s| s.pid != Some(pid));
+                    self.file_log_overlays.retain(|(_, p), _| *p != Some(pid));
+                    self.inv.running.retain(|a| a.pid != pid);
+                    if !was_dead {
+                        match result {
+                            Ok(()) => {
+                                self.message = format!("stopped {label}");
+                                self.request_process_refresh();
+                            }
+                            Err(e) => {
+                                self.message = format!("stop failed: {e}");
+                            }
+                        }
+                    }
+                    self.rebuild_rows();
+                }
+                LifecycleEvent::BatchStopped {
+                    project_paths,
+                    pids,
+                    stopped,
+                } => {
+                    for p in project_paths {
+                        if self.busy_projects.get(&p) == Some(&PendingOp::Stopping) {
+                            self.busy_projects.remove(&p);
+                        }
+                    }
+                    for pid in pids {
+                        self.busy_pids.remove(&pid);
+                        self.file_logs.retain(|_, s| s.pid != Some(pid));
+                        self.file_log_overlays.retain(|(_, p), _| *p != Some(pid));
+                        self.inv.running.retain(|a| a.pid != pid);
+                    }
+                    self.message = format!("batch stopped {stopped} service(s)");
+                    self.rebuild_rows();
+                    self.request_process_refresh();
+                }
+                LifecycleEvent::PortConflictFound { conflict, port } => {
+                    if let Some(c) = conflict {
+                        self.message = format!(
+                            "port :{} occupied by {} (pid {}) · press x -> Kill & Retry",
+                            c.port, c.blocker_name, c.blocker_pid
+                        );
+                        self.port_conflict = Some(c);
+                        self.rebuild_rows();
+                    } else {
+                        self.message = format!("launch failed: port :{port} is already in use");
+                    }
+                }
+            }
+        }
+        if changed {
+            self.sync_log_target();
         }
     }
 
@@ -2808,6 +3388,10 @@ impl App {
         let Some(row) = self.current_row().cloned() else {
             return;
         };
+        if let Some(op) = row.pending_op {
+            self.message = format!("{} is currently {}…", row.label, op.label().to_lowercase());
+            return;
+        }
         let RowKind::App { pid, .. } = row.kind;
         let Some(pid) = pid else {
             self.message = "service is not running".into();
@@ -2821,7 +3405,7 @@ impl App {
                 self.mode = Mode::ConfirmStop;
                 return;
             }
-            self.finish_stop_managed(&id, true);
+            self.request_stop_managed_async(&id, true);
         } else {
             self.confirm_pid = Some(pid);
             self.mode = Mode::ConfirmStop;
@@ -2849,6 +3433,10 @@ impl App {
         let Some(row) = self.current_row().cloned() else {
             return;
         };
+        if let Some(op) = row.pending_op {
+            self.message = format!("{} is already {}…", row.label, op.label().to_lowercase());
+            return;
+        }
         let RowKind::App {
             project: Some(pi),
             pid,
@@ -2857,18 +3445,13 @@ impl App {
             self.message = "no project selected".into();
             return;
         };
-        if let Some(pid) = pid {
-            if let Some(m) = self.runner.find_by_pid(pid) {
-                let id = m.id.clone();
-                let _ = self.stop_managed(&id);
-            } else {
-                self.message = "externally started process · stop it first (s)".into();
-                return;
-            }
+        if let Some(pid) = pid
+            && self.runner.find_by_pid(pid).is_none()
+        {
+            self.message = "externally started process · stop it first (s)".into();
+            return;
         }
-        if let Err(e) = self.launch_project_with_mode(pi, force_build, skip_build) {
-            self.message = format!("launch failed: {e:#}");
-        }
+        self.request_launch_async(pi, force_build, skip_build, true);
     }
 
     fn toggle_mark_selected(&mut self) {
@@ -2913,28 +3496,22 @@ impl App {
             .enumerate()
             .filter_map(|(i, p)| self.marked_projects.contains(&p.path).then_some(i))
             .collect();
-        let mut started = 0usize;
+        let mut queued = 0usize;
         for pi in targets {
             let path = self.inv.projects[pi].path.clone();
-            if let Some(m) = self.runner.find_by_project(&path)
-                && matches!(m.state, RunState::Starting | RunState::Running)
-            {
-                if force_build || skip_build {
-                    let id = m.id.clone();
-                    let _ = self.stop_managed(&id);
-                } else {
-                    continue;
-                }
+            let already_live = self
+                .runner
+                .find_by_project(&path)
+                .is_some_and(|m| matches!(m.state, RunState::Starting | RunState::Running));
+            if already_live && !force_build && !skip_build {
+                continue;
             }
-            if self
-                .launch_project_with_mode(pi, force_build, skip_build)
-                .is_ok()
-            {
-                started += 1;
+            if self.request_launch_async(pi, force_build, skip_build, already_live) {
+                queued += 1;
             }
         }
         self.message = format!(
-            "batch launched {started} of {} marked service(s)",
+            "launching {queued} of {} marked service(s)…",
             self.marked_projects.len()
         );
     }
@@ -3014,15 +3591,15 @@ impl App {
         }) else {
             return;
         };
-        let owner = scan::process::find_port_owner(port).or_else(|| {
-            self.inv
-                .running
-                .iter()
-                .find(|a| a.ports.contains(&port))
-                .map(|a| (a.pid, a.name.clone()))
-        });
-        if let Some((blocker_pid, blocker_name)) = owner {
-            let project_name = self.inv.projects[project_idx].name.clone();
+        let project_name = self.inv.projects[project_idx].name.clone();
+        // Fast path: check already-scanned running apps in memory before spawning netstat/lsof.
+        if let Some((blocker_pid, blocker_name)) = self
+            .inv
+            .running
+            .iter()
+            .find(|a| a.ports.contains(&port))
+            .map(|a| (a.pid, a.name.clone()))
+        {
             self.message = format!(
                 "port :{port} occupied by {blocker_name} (pid {blocker_pid}) · press x -> Kill & Retry"
             );
@@ -3034,23 +3611,51 @@ impl App {
                 blocker_name,
             });
             self.rebuild_rows();
-        } else {
-            self.message = format!("launch failed: port :{port} is already in use");
+            return;
         }
+        // Slow path: probe OS socket table on a background thread so UI never stalls.
+        let tx = self.lifecycle_tx.clone();
+        let dirty = self.runner.dirty_handle();
+        let _ = std::thread::Builder::new()
+            .name("tspb-port-owner".into())
+            .spawn(move || {
+                let conflict =
+                    scan::process::find_port_owner(port).map(|(blocker_pid, blocker_name)| {
+                        PortConflict {
+                            project_idx,
+                            project_name,
+                            port,
+                            blocker_pid,
+                            blocker_name,
+                        }
+                    });
+                let _ = tx.send(LifecycleEvent::PortConflictFound { conflict, port });
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+            });
     }
 
     pub fn request_rescan(&mut self) {
         if self.rescan_rx.is_some() {
+            self.message = "rescan already in progress…".into();
             return;
         }
+        if let Some(last) = self.last_rescan_at
+            && last.elapsed() < Duration::from_millis(1500)
+        {
+            self.message = "debounced: workspace was just rescanned".into();
+            return;
+        }
+        self.last_rescan_at = Some(Instant::now());
         let cfg = self.cfg.clone();
         let (tx, rx) = std::sync::mpsc::channel();
+        let dirty = self.runner.dirty_handle();
         self.rescan_rx = Some(rx);
         self.message = "rescanning workspace in background…".into();
         if std::thread::Builder::new()
             .name("tspb-rescan".into())
             .spawn(move || {
                 let _ = tx.send(scan::collect(&cfg));
+                dirty.store(true, std::sync::atomic::Ordering::Release);
             })
             .is_err()
         {
@@ -3298,6 +3903,7 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        self.poll_lifecycle();
         let poll = self.runner.poll();
         for (old_pid, new_pid) in poll.pid_updates {
             if self.confirm_pid == Some(old_pid) {
@@ -3430,11 +4036,14 @@ impl App {
                 project: Some(pi),
                 pid,
             } => {
-                let p = &self.inv.projects[pi].path;
-                if let Some(pid) = pid {
-                    format!("APP::{}::{}", p.display(), pid)
+                if let Some(proj) = self.inv.projects.get(pi) {
+                    if let Some(pid) = pid {
+                        format!("APP::{}::{}", proj.path.display(), pid)
+                    } else {
+                        format!("APP::{}", proj.path.display())
+                    }
                 } else {
-                    format!("APP::{}", p.display())
+                    format!("APP::{}::{:?}", r.label, pid)
                 }
             }
             RowKind::App { project: None, pid } => format!("EXT::{}::{:?}", r.label, pid),

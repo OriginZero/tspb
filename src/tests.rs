@@ -5312,12 +5312,14 @@ fn yml_picker_switches_config_preserves_port_and_launches_with_switched_yml() {
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        app.runner.poll();
-        if app
-            .runner
-            .managed
-            .values()
-            .all(|m| matches!(m.state, RunState::Exited | RunState::Failed))
+        app.tick();
+        if !app.has_pending_ops()
+            && !app.runner.managed.is_empty()
+            && app
+                .runner
+                .managed
+                .values()
+                .all(|m| matches!(m.state, RunState::Exited | RunState::Failed))
         {
             break;
         }
@@ -5580,4 +5582,118 @@ fn jeecg_style_maven_profiles_activate_dash_p_in_prebuild_and_run_plus_jvm_syspr
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(windows)]
+#[test]
+fn async_restart_is_non_blocking_and_debounced() {
+    use std::time::{Duration, Instant};
+
+    let jdk = Jdk {
+        name: "test-jdk".into(),
+        home: std::env::temp_dir(),
+        version: "17".into(),
+        java: PathBuf::from("java.exe"),
+        origin: Origin::Env,
+    };
+    let mut runner = Runner::new(100);
+    let (project, id) = fake_service("svc-async-restart", "RESTART_READY", &jdk, &mut runner);
+    let tmp = project.path.clone();
+    wait_for_line(&mut runner, &id, "RESTART_READY");
+    let old_pid = runner.managed[&id].pid;
+
+    let mut inv = fake_inventory();
+    inv.projects = vec![project.clone()];
+    inv.running.clear();
+    inv.mavens = vec![Maven {
+        name: "fake-mvn".into(),
+        home: tmp.clone(),
+        version: "3.9".into(),
+        executable: tmp.join("bin/mvn.cmd"),
+        origin: Origin::Env,
+        wrapper: false,
+    }];
+
+    let mut app = App::with_inventory(Config::default(), inv);
+    app.runner = runner;
+    app.rebuild_rows();
+    app.selected = 0;
+
+    // 1. Pressing `r` returns immediately without blocking on taskkill / spawn.
+    let t0 = Instant::now();
+    app.handle(Action::Restart);
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "restart must not block the UI thread: took {:?}",
+        t0.elapsed()
+    );
+    assert!(app.has_pending_ops());
+    assert_eq!(
+        app.busy_projects.get(&project.path).copied(),
+        Some(PendingOp::Restarting)
+    );
+    assert_eq!(app.rows[0].pending_op, Some(PendingOp::Restarting));
+
+    // 2. A second `r` while already restarting is ignored immediately.
+    app.handle(Action::Restart);
+    assert!(
+        app.message.contains("already"),
+        "in-flight duplicate restart must be guarded: {}",
+        app.message
+    );
+
+    // 3. Background worker completes and tick() installs the new process.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && app.has_pending_ops() {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!app.has_pending_ops(), "async restart should complete");
+    let new_id = app
+        .runner
+        .managed
+        .keys()
+        .next()
+        .cloned()
+        .expect("restarted managed run present");
+    let new_pid = app.runner.managed[&new_id].pid;
+    assert_ne!(new_pid, old_pid, "restarted service must have a fresh pid");
+
+    // 4. Pressing `r` again immediately within debounce_window is debounced.
+    app.handle(Action::Restart);
+    assert!(
+        app.message.contains("debounced"),
+        "rapid restart within cooldown must be debounced: {}",
+        app.message
+    );
+    assert!(!app.has_pending_ops());
+
+    let _ = app.stop_managed(&new_id);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rescan_is_debounced_against_rapid_triggers() {
+    let mut app = test_app();
+    app.request_rescan();
+    assert!(app.is_rescanning());
+
+    // While in progress, another trigger is rejected without spawning a second thread.
+    app.request_rescan();
+    assert!(app.message.contains("already in progress"));
+
+    // Wait for rescan to finish, then trigger immediately -> debounced!
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline && app.is_rescanning() {
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!app.is_rescanning());
+    app.request_rescan();
+    assert!(
+        app.message.contains("debounced"),
+        "immediate rescan after completion must be debounced: {}",
+        app.message
+    );
+    assert!(!app.is_rescanning());
 }

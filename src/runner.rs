@@ -124,6 +124,32 @@ impl Default for Runner {
     }
 }
 
+pub struct LaunchJob {
+    pub project: Project,
+    pub cfg: LaunchConfig,
+    pub jdk: Jdk,
+    pub maven: Option<Maven>,
+    pub app_cfg: AppConfig,
+    pub override_cfg: Option<LaunchOverride>,
+    pub eco_mode: bool,
+    pub force_build: bool,
+    pub skip_build: bool,
+    capacity: usize,
+    dirty: Arc<AtomicBool>,
+    reactor_stamps: HashMap<ReactorStampKey, ReactorBuildStamp>,
+}
+
+pub struct StopHandle {
+    managed: Managed,
+    dirty: Arc<AtomicBool>,
+}
+
+impl StopHandle {
+    pub fn pid(&self) -> u32 {
+        self.managed.pid
+    }
+}
+
 impl Runner {
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -138,6 +164,334 @@ impl Runner {
     /// modified log buffers since the last check.
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn dirty_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dirty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_launch_job(
+        &self,
+        project: Project,
+        cfg: LaunchConfig,
+        jdk: Jdk,
+        maven: Option<Maven>,
+        app_cfg: AppConfig,
+        override_cfg: Option<LaunchOverride>,
+        eco_mode: bool,
+        force_build: bool,
+        skip_build: bool,
+    ) -> LaunchJob {
+        LaunchJob {
+            project,
+            cfg,
+            jdk,
+            maven,
+            app_cfg,
+            override_cfg,
+            eco_mode,
+            force_build,
+            skip_build,
+            capacity: self.capacity,
+            dirty: Arc::clone(&self.dirty),
+            reactor_stamps: self.reactor_stamps.clone(),
+        }
+    }
+
+    pub fn insert_managed(&mut self, managed: Managed) -> String {
+        let id = managed.id.clone();
+        if let Some(old) = self.managed.remove(&id) {
+            signal_tailer_stop(&old.tailer_stop);
+            let _ = std::fs::remove_file(&old.log_path);
+        }
+        self.dirty.store(true, Ordering::Release);
+        self.managed.insert(id.clone(), managed);
+        id
+    }
+
+    /// Execute the full launch preparation (reactor detection, source tree snapshot,
+    /// Maven profile resolution, and subprocess spawn). Safe to run on a background thread.
+    pub fn execute_launch_job(job: LaunchJob) -> Result<Managed> {
+        let project = &job.project;
+        let cfg = &job.cfg;
+        let jdk = &job.jdk;
+        let maven = job.maven.as_ref();
+        let app_cfg = &job.app_cfg;
+        let id = format!("{}::{}", project.path.display(), cfg.name);
+
+        let configured_workdir = cfg.module_dir.clone().filter(|d| d.is_dir());
+        let cwd = if project.build == BuildTool::Maven {
+            match configured_workdir.as_ref() {
+                Some(d) if d.join("pom.xml").is_file() && find_maven_reactor(d).is_some() => {
+                    d.clone()
+                }
+                _ if project.path.join("pom.xml").is_file() => project.path.clone(),
+                Some(d) => d.clone(),
+                None => project.path.clone(),
+            }
+        } else {
+            configured_workdir
+                .clone()
+                .unwrap_or_else(|| project.path.clone())
+        };
+        let requested_skip = job.skip_build && !job.force_build;
+        let has_classes = !requested_skip || has_compiled_classes(project.build, &cwd);
+        let effective_skip_build = requested_skip && has_classes;
+        let no_build_fallback = requested_skip && !has_classes;
+        let effective_opts = LaunchOptions {
+            override_cfg: job.override_cfg.as_ref(),
+            eco_mode: job.eco_mode,
+            force_build: job.force_build,
+            skip_build: effective_skip_build,
+        };
+        let inv = build_invocation_with_options(project, cfg, maven, app_cfg, &effective_opts);
+        let mut run_program = inv.program;
+        let mut run_args = inv.args;
+        if project.build == BuildTool::Maven
+            && let Some(ref wd) = configured_workdir
+            && wd != &cwd
+            && !run_args
+                .iter()
+                .any(|a| a.starts_with("-Dspring-boot.run.workingDirectory="))
+        {
+            run_args.push(format!(
+                "-Dspring-boot.run.workingDirectory={}",
+                wd.display()
+            ));
+        }
+        let gradle_jvm_opts = inv.gradle_jvm_opts;
+
+        let reactor = (project.build == BuildTool::Maven && app_cfg.build_reactor_deps)
+            .then(|| find_maven_reactor(&cwd))
+            .flatten();
+        let active_profiles_str = effective_opts
+            .override_cfg
+            .map(|o| o.profiles.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.active_profiles.trim());
+        let maven_profiles = if project.build == BuildTool::Maven && !active_profiles_str.is_empty()
+        {
+            matching_maven_profiles(
+                &cwd,
+                reactor.as_ref().map(|r| r.root.as_path()),
+                active_profiles_str,
+            )
+        } else {
+            Vec::new()
+        };
+
+        let logs: LogBuf = Arc::new(Mutex::new(VecDeque::with_capacity(job.capacity.min(4096))));
+        let started_flag = Arc::new(AtomicBool::new(false));
+        let active_readers = Arc::new(AtomicUsize::new(0));
+        let maven_home = maven.map(|m| m.home.clone());
+        let log_path = allocate_session_log_path(&project.name)?;
+
+        let mut skip_reactor = effective_skip_build;
+        let mut reactor_snapshot_now: Option<ReactorSnapshot> = None;
+        let stamp_key = reactor.as_ref().map(|r| ReactorStampKey {
+            root: r.root.clone(),
+            module_rel: r.module_rel.clone(),
+            jdk_home: jdk.home.clone(),
+            maven_home: maven_home.clone(),
+            maven_profiles: maven_profiles.clone(),
+            extra_args: app_cfg.extra_args.clone(),
+        });
+        if !effective_skip_build
+            && let (Some(r), Some(key)) = (reactor.as_ref(), stamp_key.as_ref())
+        {
+            reactor_snapshot_now = reactor_source_snapshot(&r.root);
+            if !job.force_build
+                && let Some(stamp) = job.reactor_stamps.get(key)
+                && let Some(ref cur) = reactor_snapshot_now
+                && cur == &stamp.snapshot
+                && cur.latest_mtime < stamp.build_started_at
+            {
+                skip_reactor = true;
+            }
+        }
+
+        if no_build_fallback {
+            push_line(
+                &logs,
+                job.capacity,
+                "[no-build fallback] compiled classes not found, building before launch".into(),
+                &job.dirty,
+            );
+        }
+
+        let (child, tailer_stop, next_step) = if let Some(ref reactor) = reactor
+            && !skip_reactor
+        {
+            let build_started_at = SystemTime::now();
+            let (build_program, build_args) = build_reactor_invocation_with_profiles(
+                reactor,
+                &run_program,
+                maven,
+                app_cfg,
+                &maven_profiles,
+            );
+            if maven.is_none() && run_program.components().count() == 1 {
+                run_program = build_program.clone();
+            }
+            push_line(
+                &logs,
+                job.capacity,
+                format!(
+                    "[pre-build] compiling reactor dependencies for {}",
+                    reactor.module_rel
+                ),
+                &job.dirty,
+            );
+            push_line(
+                &logs,
+                job.capacity,
+                format!("$ {} {}", build_program.display(), build_args.join(" ")),
+                &job.dirty,
+            );
+            push_line(
+                &logs,
+                job.capacity,
+                format!(
+                    "  JDK {} ({}) | cwd {}",
+                    jdk.name,
+                    jdk.version,
+                    reactor.root.display()
+                ),
+                &job.dirty,
+            );
+            let (child, stop_sig) = spawn_process(
+                &SpawnTarget {
+                    program: &build_program,
+                    args: &build_args,
+                    cwd: &reactor.root,
+                    jdk_home: &jdk.home,
+                    maven_home: maven_home.as_deref(),
+                    envs: &cfg.envs,
+                    color_output: app_cfg.color_output,
+                    gradle_jvm_opts: None,
+                    log_path: &log_path,
+                },
+                &logs,
+                &started_flag,
+                &active_readers,
+                &job.dirty,
+                job.capacity,
+                false,
+            )?;
+            let reactor_stamp = stamp_key.zip(reactor_snapshot_now).map(|(key, snapshot)| {
+                (
+                    key,
+                    ReactorBuildStamp {
+                        snapshot,
+                        build_started_at,
+                    },
+                )
+            });
+            let next = PendingStep {
+                program: run_program,
+                args: run_args,
+                cwd,
+                jdk_home: jdk.home.clone(),
+                jdk_name: jdk.name.clone(),
+                jdk_version: jdk.version.clone(),
+                maven_home,
+                envs: cfg.envs.clone(),
+                color_output: app_cfg.color_output,
+                gradle_jvm_opts,
+                reactor_stamp,
+            };
+            (child, stop_sig, Some(next))
+        } else {
+            if effective_skip_build {
+                if let Some(ref r) = reactor {
+                    let (build_program, _) =
+                        build_reactor_invocation(r, &run_program, maven, app_cfg);
+                    if maven.is_none() && run_program.components().count() == 1 {
+                        run_program = build_program;
+                    }
+                }
+                push_line(
+                    &logs,
+                    job.capacity,
+                    "[no-build] skipping reactor pre-build and source compilation (press x -> Force Rebuild)"
+                        .into(),
+                    &job.dirty,
+                );
+            } else if skip_reactor {
+                if let Some(ref r) = reactor {
+                    let (build_program, _) =
+                        build_reactor_invocation(r, &run_program, maven, app_cfg);
+                    if maven.is_none() && run_program.components().count() == 1 {
+                        run_program = build_program;
+                    }
+                }
+                push_line(
+                    &logs,
+                    job.capacity,
+                    "[pre-build skipped] reactor sources unchanged since last build (press x -> Force Rebuild)"
+                        .into(),
+                    &job.dirty,
+                );
+            }
+            push_line(
+                &logs,
+                job.capacity,
+                format!("$ {} {}", run_program.display(), run_args.join(" ")),
+                &job.dirty,
+            );
+            push_line(
+                &logs,
+                job.capacity,
+                format!(
+                    "  JDK {} ({}) | cwd {}",
+                    jdk.name,
+                    jdk.version,
+                    cwd.display()
+                ),
+                &job.dirty,
+            );
+            let (child, stop_sig) = spawn_process(
+                &SpawnTarget {
+                    program: &run_program,
+                    args: &run_args,
+                    cwd: &cwd,
+                    jdk_home: &jdk.home,
+                    maven_home: maven_home.as_deref(),
+                    envs: &cfg.envs,
+                    color_output: app_cfg.color_output,
+                    gradle_jvm_opts: gradle_jvm_opts.as_deref(),
+                    log_path: &log_path,
+                },
+                &logs,
+                &started_flag,
+                &active_readers,
+                &job.dirty,
+                job.capacity,
+                true,
+            )?;
+            (child, stop_sig, None)
+        };
+
+        let pid = child.id();
+        let label = format!("{} / {}", project.name, cfg.name);
+        job.dirty.store(true, Ordering::Release);
+        Ok(Managed {
+            id,
+            label,
+            pid,
+            state: RunState::Starting,
+            project_path: project.path.clone(),
+            started_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            logs,
+            log_path,
+            started_flag,
+            active_readers,
+            tailer_stop,
+            exited_at: None,
+            next_step,
+            child,
+        })
     }
 
     #[cfg(test)]
@@ -184,291 +538,19 @@ impl Runner {
                 let _ = std::fs::remove_file(&old.log_path);
             }
         }
-
-        let configured_workdir = cfg.module_dir.clone().filter(|d| d.is_dir());
-        let cwd = if project.build == BuildTool::Maven {
-            // IDEA run configurations frequently set WORKING_DIRECTORY to `$PROJECT_DIR$`
-            // or a custom subdirectory. Maven itself must still execute from the module
-            // directory so it builds the right module and locates its enclosing reactor;
-            // we forward the distinct runtime working directory via
-            // `-Dspring-boot.run.workingDirectory=...`.
-            match configured_workdir.as_ref() {
-                Some(d) if d.join("pom.xml").is_file() && find_maven_reactor(d).is_some() => {
-                    d.clone()
-                }
-                _ if project.path.join("pom.xml").is_file() => project.path.clone(),
-                Some(d) => d.clone(),
-                None => project.path.clone(),
-            }
-        } else {
-            configured_workdir
-                .clone()
-                .unwrap_or_else(|| project.path.clone())
-        };
-        let requested_skip = opts.skip_build && !opts.force_build;
-        let has_classes = !requested_skip || has_compiled_classes(project.build, &cwd);
-        let effective_skip_build = requested_skip && has_classes;
-        let no_build_fallback = requested_skip && !has_classes;
-        let effective_opts = LaunchOptions {
-            override_cfg: opts.override_cfg,
-            eco_mode: opts.eco_mode,
-            force_build: opts.force_build,
-            skip_build: effective_skip_build,
-        };
-        let inv = build_invocation_with_options(project, cfg, maven, app_cfg, &effective_opts);
-        let mut run_program = inv.program;
-        let mut run_args = inv.args;
-        if project.build == BuildTool::Maven
-            && let Some(ref wd) = configured_workdir
-            && wd != &cwd
-            && !run_args
-                .iter()
-                .any(|a| a.starts_with("-Dspring-boot.run.workingDirectory="))
-        {
-            run_args.push(format!(
-                "-Dspring-boot.run.workingDirectory={}",
-                wd.display()
-            ));
-        }
-        let gradle_jvm_opts = inv.gradle_jvm_opts;
-
-        let reactor = (project.build == BuildTool::Maven && app_cfg.build_reactor_deps)
-            .then(|| find_maven_reactor(&cwd))
-            .flatten();
-        let active_profiles_str = effective_opts
-            .override_cfg
-            .map(|o| o.profiles.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| cfg.active_profiles.trim());
-        let maven_profiles = if project.build == BuildTool::Maven && !active_profiles_str.is_empty()
-        {
-            matching_maven_profiles(
-                &cwd,
-                reactor.as_ref().map(|r| r.root.as_path()),
-                active_profiles_str,
-            )
-        } else {
-            Vec::new()
-        };
-
-        let logs: LogBuf = Arc::new(Mutex::new(VecDeque::with_capacity(self.capacity.min(4096))));
-        let started_flag = Arc::new(AtomicBool::new(false));
-        let active_readers = Arc::new(AtomicUsize::new(0));
-        let maven_home = maven.map(|m| m.home.clone());
-        let log_path = allocate_session_log_path(&project.name)?;
-
-        // Smart pre-build skip: if this reactor module was already built in this session
-        // with the same toolchain/flags and no file in the reactor tree changed since then,
-        // skip the redundant `mvn install` step unless `force_build` was requested.
-        let mut skip_reactor = effective_skip_build;
-        let mut reactor_snapshot_now: Option<ReactorSnapshot> = None;
-        let stamp_key = reactor.as_ref().map(|r| ReactorStampKey {
-            root: r.root.clone(),
-            module_rel: r.module_rel.clone(),
-            jdk_home: jdk.home.clone(),
-            maven_home: maven_home.clone(),
-            maven_profiles: maven_profiles.clone(),
-            extra_args: app_cfg.extra_args.clone(),
-        });
-        if !effective_skip_build
-            && let (Some(r), Some(key)) = (reactor.as_ref(), stamp_key.as_ref())
-        {
-            reactor_snapshot_now = reactor_source_snapshot(&r.root);
-            if !opts.force_build
-                && let Some(stamp) = self.reactor_stamps.get(key)
-                && let Some(ref cur) = reactor_snapshot_now
-                && cur == &stamp.snapshot
-                && cur.latest_mtime < stamp.build_started_at
-            {
-                skip_reactor = true;
-            }
-        }
-
-        if no_build_fallback {
-            push_line(
-                &logs,
-                self.capacity,
-                "[no-build fallback] compiled classes not found, building before launch".into(),
-                &self.dirty,
-            );
-        }
-
-        let (child, tailer_stop, next_step) = if let Some(ref reactor) = reactor
-            && !skip_reactor
-        {
-            let build_started_at = SystemTime::now();
-            let (build_program, build_args) = build_reactor_invocation_with_profiles(
-                reactor,
-                &run_program,
-                maven,
-                app_cfg,
-                &maven_profiles,
-            );
-            if maven.is_none() && run_program.components().count() == 1 {
-                run_program = build_program.clone();
-            }
-            push_line(
-                &logs,
-                self.capacity,
-                format!(
-                    "[pre-build] compiling reactor dependencies for {}",
-                    reactor.module_rel
-                ),
-                &self.dirty,
-            );
-            push_line(
-                &logs,
-                self.capacity,
-                format!("$ {} {}", build_program.display(), build_args.join(" ")),
-                &self.dirty,
-            );
-            push_line(
-                &logs,
-                self.capacity,
-                format!(
-                    "  JDK {} ({}) | cwd {}",
-                    jdk.name,
-                    jdk.version,
-                    reactor.root.display()
-                ),
-                &self.dirty,
-            );
-            let (child, stop_sig) = spawn_process(
-                &SpawnTarget {
-                    program: &build_program,
-                    args: &build_args,
-                    cwd: &reactor.root,
-                    jdk_home: &jdk.home,
-                    maven_home: maven_home.as_deref(),
-                    envs: &cfg.envs,
-                    color_output: app_cfg.color_output,
-                    gradle_jvm_opts: None,
-                    log_path: &log_path,
-                },
-                &logs,
-                &started_flag,
-                &active_readers,
-                &self.dirty,
-                self.capacity,
-                false,
-            )?;
-            let reactor_stamp = stamp_key.zip(reactor_snapshot_now).map(|(key, snapshot)| {
-                (
-                    key,
-                    ReactorBuildStamp {
-                        snapshot,
-                        build_started_at,
-                    },
-                )
-            });
-            let next = PendingStep {
-                program: run_program,
-                args: run_args,
-                cwd,
-                jdk_home: jdk.home.clone(),
-                jdk_name: jdk.name.clone(),
-                jdk_version: jdk.version.clone(),
-                maven_home,
-                envs: cfg.envs.clone(),
-                color_output: app_cfg.color_output,
-                gradle_jvm_opts,
-                reactor_stamp,
-            };
-            (child, stop_sig, Some(next))
-        } else {
-            if effective_skip_build {
-                if let Some(ref r) = reactor {
-                    let (build_program, _) =
-                        build_reactor_invocation(r, &run_program, maven, app_cfg);
-                    if maven.is_none() && run_program.components().count() == 1 {
-                        run_program = build_program;
-                    }
-                }
-                push_line(
-                    &logs,
-                    self.capacity,
-                    "[no-build] skipping reactor pre-build and source compilation (press B to force build)"
-                        .into(),
-                    &self.dirty,
-                );
-            } else if skip_reactor {
-                if let Some(ref r) = reactor {
-                    let (build_program, _) =
-                        build_reactor_invocation(r, &run_program, maven, app_cfg);
-                    if maven.is_none() && run_program.components().count() == 1 {
-                        run_program = build_program;
-                    }
-                }
-                push_line(
-                    &logs,
-                    self.capacity,
-                    "[pre-build skipped] reactor sources unchanged since last build (press B to force)"
-                        .into(),
-                    &self.dirty,
-                );
-            }
-            push_line(
-                &logs,
-                self.capacity,
-                format!("$ {} {}", run_program.display(), run_args.join(" ")),
-                &self.dirty,
-            );
-            push_line(
-                &logs,
-                self.capacity,
-                format!(
-                    "  JDK {} ({}) | cwd {}",
-                    jdk.name,
-                    jdk.version,
-                    cwd.display()
-                ),
-                &self.dirty,
-            );
-            let (child, stop_sig) = spawn_process(
-                &SpawnTarget {
-                    program: &run_program,
-                    args: &run_args,
-                    cwd: &cwd,
-                    jdk_home: &jdk.home,
-                    maven_home: maven_home.as_deref(),
-                    envs: &cfg.envs,
-                    color_output: app_cfg.color_output,
-                    gradle_jvm_opts: gradle_jvm_opts.as_deref(),
-                    log_path: &log_path,
-                },
-                &logs,
-                &started_flag,
-                &active_readers,
-                &self.dirty,
-                self.capacity,
-                true,
-            )?;
-            (child, stop_sig, None)
-        };
-
-        let pid = child.id();
-        let label = format!("{} / {}", project.name, cfg.name);
-        self.dirty.store(true, Ordering::Release);
-        self.managed.insert(
-            id.clone(),
-            Managed {
-                id: id.clone(),
-                label,
-                pid,
-                state: RunState::Starting,
-                project_path: project.path.clone(),
-                started_at: chrono::Local::now().format("%H:%M:%S").to_string(),
-                logs,
-                log_path,
-                started_flag,
-                active_readers,
-                tailer_stop,
-                exited_at: None,
-                next_step,
-                child,
-            },
+        let job = self.build_launch_job(
+            project.clone(),
+            cfg.clone(),
+            jdk.clone(),
+            maven.cloned(),
+            app_cfg.clone(),
+            opts.override_cfg.cloned(),
+            opts.eco_mode,
+            opts.force_build,
+            opts.skip_build,
         );
-        Ok(id)
+        let managed = Self::execute_launch_job(job)?;
+        Ok(self.insert_managed(managed))
     }
 
     /// Refresh states from the OS, advance two-stage reactor builds, and detect
@@ -481,10 +563,10 @@ impl Runner {
             }
             if let Ok(Some(status)) = m.child.try_wait() {
                 signal_tailer_stop(&m.tailer_stop);
-                // Give the woken file tailer a brief spin to drain final bytes on this tick.
+                // Brief spin so fast exits drain final bytes without stalling a UI frame.
                 let wait_start = Instant::now();
                 while m.active_readers.load(Ordering::Acquire) > 0
-                    && wait_start.elapsed() < Duration::from_millis(60)
+                    && wait_start.elapsed() < Duration::from_millis(12)
                 {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -608,28 +690,50 @@ impl Runner {
         res
     }
 
+    /// Instantly detach a managed process from the runner map so termination can run
+    /// on a background worker thread without blocking the TUI event loop.
+    pub fn take_for_stop(&mut self, id: &str) -> Option<StopHandle> {
+        let mut m = self.managed.remove(id)?;
+        if !matches!(m.child.try_wait(), Ok(Some(_))) {
+            push_line(
+                &m.logs,
+                self.capacity,
+                "[stop requested]".into(),
+                &self.dirty,
+            );
+        }
+        self.dirty.store(true, Ordering::Release);
+        Some(StopHandle {
+            managed: m,
+            dirty: Arc::clone(&self.dirty),
+        })
+    }
+
+    /// Perform the blocking graceful-stop + cleanup for a detached `StopHandle`.
+    /// Safe to execute on a background worker thread.
+    pub fn execute_stop_handle(mut handle: StopHandle, extra_pid: Option<u32>) -> Result<()> {
+        let pid = handle.managed.pid;
+        let mut kill_res = Ok(());
+        if !matches!(handle.managed.child.try_wait(), Ok(Some(_))) {
+            kill_res = stop_child_gracefully(&mut handle.managed.child, pid);
+        }
+        if let Some(jpid) = extra_pid
+            && jpid != pid
+        {
+            let _ = Self::stop_external(jpid);
+        }
+        signal_tailer_stop(&handle.managed.tailer_stop);
+        let _ = std::fs::remove_file(&handle.managed.log_path);
+        remove_session_record_by_pid(&default_manifest_path(), pid);
+        handle.dirty.store(true, Ordering::Release);
+        kill_res
+    }
+
     pub fn stop(&mut self, id: &str) -> Result<()> {
-        let Some(mut m) = self.managed.remove(id) else {
+        let Some(handle) = self.take_for_stop(id) else {
             anyhow::bail!("no managed process: {id}");
         };
-        if matches!(m.child.try_wait(), Ok(Some(_))) {
-            signal_tailer_stop(&m.tailer_stop);
-            let _ = std::fs::remove_file(&m.log_path);
-            self.dirty.store(true, Ordering::Release);
-            return Ok(());
-        }
-        push_line(
-            &m.logs,
-            self.capacity,
-            "[stop requested]".into(),
-            &self.dirty,
-        );
-        let kill_res = stop_child_gracefully(&mut m.child, m.pid);
-        signal_tailer_stop(&m.tailer_stop);
-        let _ = std::fs::remove_file(&m.log_path);
-        remove_session_record_by_pid(&default_manifest_path(), m.pid);
-        self.dirty.store(true, Ordering::Release);
-        kill_res
+        Self::execute_stop_handle(handle, None)
     }
 
     /// Stop a process that was started outside this TUI (e.g. from IDEA or detached).

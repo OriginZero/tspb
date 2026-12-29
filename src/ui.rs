@@ -1,5 +1,5 @@
 use crate::app::{ActiveLogSnapshot, App, Focus, LayoutMode, LogMenuItem, Mode};
-use crate::model::{LogLevelFilter, RowKind, RunState, SpringConfigKind, View};
+use crate::model::{LogLevelFilter, PendingOp, RowKind, RunState, SpringConfigKind, View};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{
@@ -197,6 +197,13 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &mut App) {
             Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
         ));
     }
+    if app.has_pending_ops() {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            " BUSY… ",
+            Style::default().fg(Color::Black).bg(PICKED).bold(),
+        ));
+    }
 
     spans.push(Span::styled(
         format!("  build: {}", app.cfg.effective_build_mode().label()),
@@ -352,11 +359,19 @@ fn render_services(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         .rows
         .iter()
         .map(|r| {
-            let st_color = state_color(r.state, r.building);
-            let st_word = if r.building {
-                "BUILD"
+            let (st_color, st_glyph, st_word) = if let Some(op) = r.pending_op {
+                let c = match op {
+                    PendingOp::Stopping => Color::Yellow,
+                    PendingOp::Restarting | PendingOp::Launching => Color::Cyan,
+                };
+                (c, "\u{25d0}", op.label())
             } else {
-                r.state.marker()
+                let w = if r.building {
+                    "BUILD"
+                } else {
+                    r.state.marker()
+                };
+                (state_color(r.state, r.building), r.state.glyph(), w)
             };
             let marked = app.is_row_marked(r);
             let mark_prefix = if marked { "✓ " } else { "" };
@@ -392,7 +407,7 @@ fn render_services(f: &mut Frame<'_>, area: Rect, app: &mut App) {
 
             let mut spans = vec![
                 Span::styled(
-                    format!("{} {:<6}", r.state.glyph(), st_word),
+                    format!("{st_glyph} {:<6}", st_word),
                     Style::default().fg(st_color).bold(),
                 ),
                 Span::raw(" "),

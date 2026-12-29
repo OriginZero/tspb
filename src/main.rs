@@ -437,12 +437,14 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut app::Ap
             let prev_rows = app.rows.len();
             let prev_msg = app.message.clone();
             let was_rescanning = app.is_rescanning();
+            let was_busy = app.has_pending_ops();
             app.tick();
             last_tick = Instant::now();
             if app.runner.take_dirty()
                 || app.rows.len() != prev_rows
                 || app.message != prev_msg
                 || was_rescanning != app.is_rescanning()
+                || was_busy != app.has_pending_ops()
             {
                 needs_draw = true;
             }

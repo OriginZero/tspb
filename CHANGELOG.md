@@ -4,6 +4,20 @@ All notable changes to tspb are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-29
+
+### Changed
+
+- **Non-blocking asynchronous lifecycle operations (`launch` / `restart` / `stop` / batch stop / port-conflict fix & probe).**
+  Moved blocking process-tree termination (`taskkill` / `SIGTERM` grace waits), Maven reactor source-tree snapshotting, subprocess spawning, and OS port-owner lookup (`netstat` / `lsof`) off the TUI event loop onto background worker threads with event-driven dirty wakeups. Pressing `r` / `s` / `Enter` now returns immediately (`<1ms`), showing live `◐ RSTRT` / `◐ STOP..` / `◐ LAUNCH` row states and a header `BUSY…` badge while keeping the service pinned in the active list; `Q` (stop all & quit) now terminates managed processes in parallel.
+- **Per-service in-flight guards & action debounce.**
+  Prevented duplicate triggers while a service has an in-flight `Launching` / `Restarting` / `Stopping` worker and added an 800ms cooldown window for repeated launch/restart triggers (1500ms for workspace rescan) so rapid double-taps or buffered keypresses cannot double-restart a service.
+
+### Fixed
+
+- **Out-of-bounds panic in `row_key` when a background rescan shrinks the project list.**
+  Guarded `self.inv.projects.get(pi)` in `App::row_key` so rescanning a workspace with fewer modules never panics.
+
 ## [0.6.0] - 2026-12-29
 
 ### Changed
